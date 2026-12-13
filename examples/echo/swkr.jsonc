@@ -1,0 +1,6 @@
+{
+  "name": "echo",
+  "main": "main.ts",
+  // Replies stay off until you set both the account alias and the Slack channel ID.
+  "vars": { "ACCOUNT": "", "CHANNEL": "" }
+}

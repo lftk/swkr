@@ -1,0 +1,229 @@
+#!/usr/bin/env bun
+import { resolve } from "node:path";
+import { parseCommand, type CommandArgs } from "./commands/args.ts";
+import {
+  assertDaemonMatchesLocal,
+  assertDaemonStatusMatchesLocal,
+  startDaemon,
+  stopDaemon,
+} from "./commands/daemon.ts";
+import { runAuthImport, runAuthRemove, runAuthStatus } from "./commands/auth.ts";
+import { runLogsCommand } from "./commands/logs.ts";
+import { runSecretCommand } from "./commands/secret.ts";
+import { printStatus } from "./commands/status.ts";
+import {
+  installWorker,
+  workerDirectory,
+  uninstallWorker,
+  scaffoldWorker,
+  type InstallResult,
+} from "./commands/worker.ts";
+import { runDevSession } from "./commands/dev.ts";
+import { loadConfig, type SwkrConfig } from "./config.ts";
+import { checkDaemonVersion, describeVersion, runtimeVersion } from "./daemon/version.ts";
+import { runDaemon } from "./daemon/run.ts";
+import { DaemonIpcClient } from "./daemon/ipc-client.ts";
+import { openDatabase } from "./storage/db.ts";
+import { SlackWorkersRepository } from "./storage/repository.ts";
+import { loadWorkerConfig, resolveWorkerEntry } from "./worker-config.ts";
+
+async function withRepo<T>(
+  fn: (repo: SlackWorkersRepository, config: SwkrConfig) => Promise<T> | T,
+): Promise<T> {
+  const config = loadConfig();
+  const db = openDatabase(config.dbPath);
+  try {
+    return await fn(new SlackWorkersRepository(db), config);
+  } finally {
+    db.close();
+  }
+}
+
+function resolveWorkerNameArg(arg?: string): string {
+  const inferred = arg ?? loadWorkerConfig(process.cwd())?.name;
+  if (!inferred) {
+    throw new Error("Missing <name>. Specify a Worker name or run inside a named Worker project.");
+  }
+  return inferred;
+}
+
+async function main(): Promise<void> {
+  const argv = process.argv.slice(2);
+  if (argv.length === 1 && (argv[0] === "--version" || argv[0] === "-v")) {
+    console.log("swkr " + describeVersion(runtimeVersion));
+    return;
+  }
+  const command = parseCommand(argv);
+  if ("help" in command) {
+    console.log(command.help);
+    return;
+  }
+  const { name, flags } = command;
+  switch (name) {
+    case "new":
+      return handleNew(command);
+    case "dev":
+      return runDevSession(loadConfig(), resolve(command.args[0] ?? process.cwd()));
+    case "install":
+      return handleInstall(command);
+    case "disable":
+    case "enable":
+    case "reload":
+      return handleWorkerCommand(command);
+    case "uninstall":
+      return handleUninstall(command);
+    case "secret put":
+    case "secret list":
+    case "secret delete":
+      return runSecretCommand(command, loadConfig(), (fn) => withRepo((repo) => fn(repo)));
+    case "logs":
+      return runLogsCommand(command, loadConfig(), (fn) => withRepo((repo) => fn(repo)));
+    case "auth import":
+      return runAuthImport(flags.get("--account"));
+    case "auth status":
+      return runAuthStatus(flags.has("--json"));
+    case "auth remove":
+      return runAuthRemove(command.args[0]!);
+    case "status": {
+      const config = loadConfig();
+      const live = await new DaemonIpcClient(config.socketPath).getStatus(true);
+      checkDaemonVersion(live);
+      if (live) {
+        assertDaemonStatusMatchesLocal(live, config);
+      }
+      return withRepo((repo, cfg) =>
+        printStatus(repo, cfg, live, flags.has("--verbose"), flags.has("--json")),
+      );
+    }
+    case "daemon":
+      return runDaemon(loadConfig());
+    case "start":
+    case "restart":
+      return startDaemon(loadConfig(), name === "restart");
+    case "stop":
+      return stopDaemon(loadConfig());
+    default:
+      throw new Error("Unknown command: " + name);
+  }
+}
+
+function handleNew({ args, flags }: CommandArgs): void {
+  const customName = flags.get("--name");
+  const targetArg = args[0]!;
+  const res = scaffoldWorker(targetArg, { name: customName });
+  console.log(`Created Slack Worker "${res.workerName}" in ${res.targetDir}`);
+  console.log(`\nNext steps:`);
+  console.log(`  cd ${targetArg}`);
+  console.log(`  npm install           # Or bun install for @slack/types and @slack/web-api`);
+  console.log(`  swkr start            # Start the daemon if not already running`);
+  console.log(`  swkr dev              # Attach with hot reload (real Slack writes)`);
+  console.log(`  swkr install          # Install the Worker in ~/.swkr/workers/${res.workerName}`);
+}
+
+async function handleInstall({ args, flags }: CommandArgs): Promise<void> {
+  const sourceArg = args[0] ?? process.cwd();
+  const config = loadConfig();
+
+  const ipc = new DaemonIpcClient(config.socketPath);
+  const before = (await assertDaemonMatchesLocal(ipc, config))?.health ?? null;
+  const res = await installWorker(sourceArg, config.workersDir, {
+    nameOverride: flags.get("--name"),
+  });
+  const health = await ipc.health(true);
+  if (health?.pid !== before?.pid) checkDaemonVersion(health);
+  printInstallSuccess(res);
+  const start = flags.has("--start");
+  if (start && health?.state !== "ready") await startDaemon(config);
+  await activate(ipc, res.workerName, { requireDaemon: start });
+}
+
+async function activate(
+  ipc: DaemonIpcClient,
+  name: string,
+  { requireDaemon = false, force = false } = {},
+) {
+  const response = await ipc.reloadWorker(name, force);
+  if (!response) {
+    if (requireDaemon) throw new Error("Daemon offline after start. Activation unconfirmed.");
+    console.log(
+      "  daemon: offline, activation pending. Run swkr start to activate installed Workers.",
+    );
+  } else if (response.reloaded.includes(name)) console.log("  daemon: activated " + name);
+  else if (await withRepo((repo) => repo.isPaused(name)))
+    console.log("  daemon: disabled, activation pending");
+  else throw new Error("Activation unconfirmed for " + name);
+}
+
+function printInstallSuccess(res: InstallResult): void {
+  const kb = (res.sizeBytes / 1024).toFixed(1);
+  console.log(`Installed Worker "${res.workerName}" (${kb} KB) -> ${res.bundlePath}`);
+  console.log("  slack:       " + res.manifest.hasSlack);
+  console.log(
+    "  write as:    " +
+      (res.manifest.defaultAccount ?? "event account / explicit account if multiple"),
+  );
+  if (res.manifest.scheduledCrons.length > 0) {
+    console.log(`  scheduled:   ${res.manifest.scheduledCrons.join(", ")}`);
+  }
+}
+
+async function handleUninstall({ args, flags }: CommandArgs): Promise<void> {
+  const workerName = resolveWorkerNameArg(args[0]);
+  const config = loadConfig();
+  const ipc = new DaemonIpcClient(config.socketPath);
+  await assertDaemonMatchesLocal(ipc, config);
+  await withRepo(async (repo) => {
+    const purge = flags.has("--purge");
+    const removedFiles = uninstallWorker(workerName, config.workersDir);
+    if (!removedFiles) {
+      if (purge && repo.hasWorkerState(workerName)) {
+        await ipc.reloadWorker(workerName);
+        repo.clearWorkerState(workerName, true);
+        console.log(`Purged retained data for uninstalled Worker "${workerName}".`);
+        return;
+      }
+      console.error(`Worker "${workerName}" is not installed in ${config.workersDir}`);
+      process.exit(1);
+    }
+
+    await ipc.reloadWorker(workerName);
+    repo.clearWorkerState(workerName, purge);
+    console.log(
+      purge
+        ? "Purged Worker data."
+        : `Retained KV, secrets and logs for same-name reuse. Run swkr uninstall ${workerName} --purge to delete them.`,
+    );
+    console.log(`Uninstalled Worker "${workerName}" from ${config.workersDir}`);
+  });
+}
+
+async function handleWorkerCommand({ name: cmd, args }: CommandArgs) {
+  const config = loadConfig();
+  const name = resolveWorkerNameArg(args[0]);
+  const dir = workerDirectory(config.workersDir, name);
+  if (!resolveWorkerEntry(dir, { preferBundle: true })) throw new Error("Worker not installed");
+  const ipc = new DaemonIpcClient(config.socketPath);
+  const live = await assertDaemonMatchesLocal(ipc, config);
+  if (cmd === "reload") {
+    if (!live) {
+      throw new Error("Daemon is not running. Start it with swkr start before reloading.");
+    }
+    await activate(ipc, name, { requireDaemon: true, force: true });
+    return;
+  }
+  await withRepo(async (repo) => {
+    if (cmd === "disable") {
+      repo.setPaused(name, true);
+      await ipc.reloadWorker(name);
+      console.log("Disabled", name);
+    } else {
+      repo.setPaused(name, false);
+      await activate(ipc, name);
+    }
+  });
+}
+
+main().catch((err) => {
+  console.error("[swkr]", err instanceof Error ? err.message : String(err));
+  process.exit(1);
+});

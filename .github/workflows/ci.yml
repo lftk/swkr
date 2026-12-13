@@ -1,0 +1,44 @@
+name: CI
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+      - uses: oven-sh/setup-bun@v2
+      - run: bun install --frozen-lockfile
+      - run: bun run typecheck
+      - run: bun test
+      - name: Test the standalone CLI
+        run: |
+          bun run build
+          dist/swkr --version
+          dist/swkr --help
+      - name: Install and run the local npm tarballs
+        run: |
+          bun run build:npm --local
+          host=$(node -p 'process.platform + "-" + process.arch')
+          mkdir -p "$RUNNER_TEMP/packs"
+          npm pack ./dist/npm/swkr "./dist/npm/platforms/$host" --pack-destination "$RUNNER_TEMP/packs"
+          npm install --offline --no-audit --no-fund --prefix "$RUNNER_TEMP/smoke" "$RUNNER_TEMP"/packs/*.tgz
+          cli="$RUNNER_TEMP/smoke/node_modules/.bin/swkr"
+          export SWKR_HOME="$RUNNER_TEMP/swkr-home"
+          "$cli" --version
+          "$cli" new "$RUNNER_TEMP/demo"
+          "$cli" install "$RUNNER_TEMP/demo"
+          "$cli" uninstall demo

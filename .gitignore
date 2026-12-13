@@ -1,0 +1,15 @@
+node_modules/
+dist/
+*.db
+*.db-shm
+*.db-wal
+*.bun-build
+.*.bun-build
+.env
+.env.*
+!.env.example
+.swkr/
+credentials.json
+*.log
+*.tgz
+.DS_Store

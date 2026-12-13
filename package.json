@@ -1,0 +1,35 @@
+{
+  "name": "@lftk/swkr",
+  "version": "0.1.0-alpha.1",
+  "private": true,
+  "packageManager": "bun@1.4.5",
+  "description": "Event-driven Slack automation runtime inspired by Cloudflare Workers",
+  "repository": "github:lftk/swkr",
+  "license": "MIT",
+  "type": "module",
+  "bin": {
+    "swkr": "./src/cli.ts"
+  },
+  "scripts": {
+    "test": "bun test",
+    "typecheck": "tsc --noEmit && tsc -p examples/echo && tsc -p examples/lyrics-status",
+    "dev": "bun run src/cli.ts",
+    "dev:daemon": "bun run src/cli.ts daemon",
+    "build": "bun run build:swkr",
+    "build:swkr": "bun run scripts/build.ts",
+    "build:npm": "bun run scripts/build.ts --npm",
+    "publish:npm": "bun run scripts/publish-npm.ts"
+  },
+  "dependencies": {
+    "commander": "^15.1.0",
+    "croner": "^11.1.0",
+    "hono": "^5.0.2",
+    "valibot": "^1.6.0"
+  },
+  "devDependencies": {
+    "@slack/types": "^3.4.0",
+    "@slack/web-api": "^8.8.0",
+    "@types/bun": "1.4.5",
+    "typescript": "^5.8.0"
+  }
+}

@@ -1,0 +1,10 @@
+{
+  "name": "lyrics-status",
+  "main": "main.ts",
+  // Set `defaultAccount` if you have more than one Slack account configured.
+  // "defaultAccount": "work",
+  // Run `scheduled()` every minute (cron uses the daemon's local time).
+  "triggers": {
+    "crons": ["* * * * *"]
+  }
+}
