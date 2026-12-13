@@ -11,12 +11,12 @@ The daemon shares one WebSocket per account. Events missed during a disconnect, 
 The **alpha preview** supports macOS and Linux (glibc) on x64 and arm64. Install with npm and Node.js.
 
 ```sh
-npm install -g swkr@next
+npm install -g @lftk/swkr@next
 swkr --version
 swkr --help
 ```
 
-The platform binary includes Bun. If npm skips optional dependencies, reinstall with `npm install -g swkr@next --include=optional`.
+The platform binary includes Bun. If npm skips optional dependencies, reinstall with `npm install -g @lftk/swkr@next --include=optional`.
 
 ## Create a Worker
 
@@ -177,7 +177,7 @@ bun run build:npm          # All four binaries and launcher
 bun run publish:npm --dry-run
 ```
 
-Each npm build replaces `dist/npm`. The publish script defaults to a dry run and requires registry access. It checks the build, packs all five packages, compares their integrity with published versions and simulates publishing the platform packages before `swkr`. Prereleases default to `next`.
+Each npm build replaces `dist/npm`. The publish script defaults to a dry run and requires registry access. It checks the build, packs all five packages, compares their integrity with published versions and simulates publishing the platform packages before `@lftk/swkr`. Prereleases default to `next`.
 
 Only `--publish` enables uploads. To resume an interrupted release, keep the original `dist/npm` and rerun the dry run with the same tag. Matching versions are skipped. A mismatch stops the entire plan before any upload. Reuse the original artifacts or bump the version. Skipping a package leaves its registry tags unchanged.
 

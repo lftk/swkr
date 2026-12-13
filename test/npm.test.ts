@@ -39,7 +39,7 @@ afterAll(() => rmSync(root, { recursive: true, force: true }));
 test("npm manifests ship a Node launcher and four version-pinned native packages", async () => {
   const pkg = await Bun.file(join(main, "package.json")).json();
   expect(pkg).toMatchObject({
-    name: "swkr",
+    name: "@lftk/swkr",
     version,
     bin: { swkr: "bin/swkr.js" },
     license: "MIT",
@@ -104,7 +104,7 @@ test("npm manifests ship a Node launcher and four version-pinned native packages
 
 test("release preflight checks all packages and puts the main package last", () => {
   const plan = publishPlan(dist, ["--dry-run"]);
-  expect(plan.map((p) => p.name)).toEqual([...names, "swkr"]);
+  expect(plan.map((p) => p.name)).toEqual([...names, "@lftk/swkr"]);
   for (const { cmd } of plan) {
     expect(cmd).toContain("--dry-run");
     expect(cmd[cmd.indexOf("--tag") + 1]).toBe(version.includes("-") ? "next" : "latest");
@@ -157,13 +157,13 @@ test("resume compares exact tarballs before publishing and stops on conflict or 
     (pkg) => (names.slice(0, 2).includes(pkg.name) ? pack(pkg).integrity : null),
     pack,
   );
-  expect(pending.map((p) => p.name)).toEqual([...names.slice(2), "swkr"]);
+  expect(pending.map((p) => p.name)).toEqual([...names.slice(2), "@lftk/swkr"]);
   for (const p of pending) {
     expect(p.cmd).toContain("--dry-run");
     expect(p.cmd.at(-1)).toBe(pack(p).path);
   }
   expect(() =>
-    prepareRelease(plan, root, (pkg) => (pkg.name === "swkr" ? "different" : null), pack),
+    prepareRelease(plan, root, (pkg) => (pkg.name === "@lftk/swkr" ? "different" : null), pack),
   ).toThrow("Integrity mismatch");
   expect(() =>
     prepareRelease(

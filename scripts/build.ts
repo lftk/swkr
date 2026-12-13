@@ -105,7 +105,7 @@ export const mainPackage = {
   dir: "swkr",
   manifest: {
     ...common,
-    name: "swkr",
+    name: runtime.name,
     description: runtime.description,
     keywords: ["slack", "automation", "workers", "cli"],
     bin: { swkr: "bin/swkr.js" },

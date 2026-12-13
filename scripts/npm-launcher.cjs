@@ -16,7 +16,7 @@ try {
   binary = require.resolve(pkg + "/bin/swkr");
 } catch {
   console.error(
-    `Missing ${pkg}. Reinstall swkr with optional dependencies enabled (remove --omit=optional or use --include=optional).`,
+    `Missing ${pkg}. Reinstall @lftk/swkr with optional dependencies enabled (remove --omit=optional or use --include=optional).`,
   );
   process.exit(1);
 }
