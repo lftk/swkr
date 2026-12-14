@@ -1,7 +1,7 @@
 import { existsSync } from "node:fs";
 import type { SlackAccountInfo } from "../sdk/index.ts";
 import { createWorkerLoader } from "../container.ts";
-import type { SwkrConfig } from "../config.ts";
+import { loadGlobalAiConfig, type SwkrConfig } from "../config.ts";
 import { DaemonIpcClient } from "../daemon/ipc-client.ts";
 import { CronScheduler } from "../runtime/cron.ts";
 import { EventDispatcher } from "../runtime/dispatcher.ts";
@@ -119,6 +119,11 @@ export async function runDevSession(baseConfig: SwkrConfig, targetDir: string): 
       hub: proxy,
       repo,
       timers,
+      homeDir: baseConfig.homeDir,
+      getAiConfig: () =>
+        baseConfig.aiOverridden
+          ? { ai: baseConfig.ai }
+          : loadGlobalAiConfig(baseConfig.homeDir),
       getExtraSecrets: (name) => ipc.getDevSecrets(name),
       onSourceConfig: refreshAmbientDts,
     },

@@ -19,7 +19,7 @@ import {
   type DevSlackCallResponse,
   type WriteOutcome,
 } from "./ipc-types.ts";
-import { runtimeVersion } from "./version.ts";
+import { DAEMON_CAPABILITIES, runtimeVersion } from "./version.ts";
 
 const LOG_STREAM_POLL_MS = 350;
 
@@ -65,6 +65,7 @@ function createDaemonIpcApp(ctx: {
         ok: true,
         state: getState(),
         ...runtimeVersion,
+        capabilities: [...DAEMON_CAPABILITIES],
         pid: process.pid,
         startedAt,
         uptimeMs: Date.now() - startedAt,

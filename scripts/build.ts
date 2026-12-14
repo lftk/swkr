@@ -22,11 +22,14 @@ const targets = ["darwin-arm64", "darwin-x64", "linux-x64", "linux-arm64"] as co
 export function buildId() {
   const hash = new Bun.CryptoHasher("sha256").update(Bun.revision);
   const sources = new Bun.Glob("src/**/*.{ts,sql}");
+  const licenses = new Bun.Glob("docs/licenses/**/*");
   for (const path of [
     "bun.lock",
     "tsconfig.json",
     "package.json",
     "scripts/build.ts",
+    "scripts/notices.ts",
+    ...Array.from(licenses.scanSync(root)).sort(),
     ...Array.from(sources.scanSync(root)).sort(),
   ]) {
     hash.update(path).update(readFileSync(join(root, path)));

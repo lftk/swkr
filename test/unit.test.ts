@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import ts from "typescript";
 import { parseCommand } from "../src/commands/args.ts";
 import { renderAmbientDts } from "../src/commands/types.ts";
 import { matchesParsedCron, parseCronExpression } from "../src/runtime/cron.ts";
@@ -137,6 +138,108 @@ describe("swkr unit tests", () => {
     expect(dts).not.toContain("expirationTtl");
     expect(dts).toContain('import("@slack/types").SlackEvent');
     expect(dts).toContain('import("@slack/web-api").Methods');
+  });
+
+  test("generated ambient swkr.d.ts supports AiJsonSchema, local $ref, explicit generics, and rejects contradictory shapes", () => {
+    const dir = mkdtempSync(join(tmpdir(), "swkr-ambient-dts-"));
+    try {
+      const dtsPath = join(dir, "swkr.d.ts");
+      const workerPath = join(dir, "main.ts");
+      writeFileSync(dtsPath, renderAmbientDts({ name: "ambient-type-check" }));
+      writeFileSync(
+        workerPath,
+        `export default {
+  async scheduled(_controller, env) {
+    const typedSchema: AiJsonSchema = {
+      type: "object",
+      properties: { id: { type: "string" } },
+      required: ["id"],
+      additionalProperties: false,
+    };
+    const getSchema = (): AiJsonSchema => typedSchema;
+    const localRef = {
+      $ref: "#/definitions/item",
+      definitions: { item: typedSchema },
+    };
+    const t1: AiToolDefinition<{ id: string }, string> = env.ai.tool({
+      description: "typed AiJsonSchema",
+      input: typedSchema,
+      execute: (x: { id: string }) => x.id.toUpperCase(),
+    });
+    const t2: AiToolDefinition<{ id: string }, unknown> = env.ai.tool<{ id: string }>({
+      description: "typed AiJsonSchema 1-arg generic",
+      input: typedSchema,
+      execute: (x) => x.id.toUpperCase(),
+    });
+    const t3: AiToolDefinition<{ id: string }, string> = env.ai.tool<{ id: string }, string>({
+      description: "typed AiJsonSchema 2-arg generic",
+      input: typedSchema,
+      execute: (x) => x.id.toUpperCase(),
+    });
+    const t4: AiToolDefinition<{ id: string }, string> = env.ai.tool({
+      description: "fn returning AiJsonSchema",
+      input: getSchema(),
+      execute: (x: { id: string }) => x.id.toUpperCase(),
+    });
+    const t5: AiToolDefinition<{ id: string }, unknown> = env.ai.tool<{ id: string }>({
+      description: "fn returning AiJsonSchema 1-arg generic",
+      input: getSchema(),
+      execute: (x) => x.id.toUpperCase(),
+    });
+    const t6: AiToolDefinition<{ id: string }, string> = env.ai.tool<{ id: string }, string>({
+      description: "fn returning AiJsonSchema 2-arg generic",
+      input: getSchema(),
+      execute: (x) => x.id.toUpperCase(),
+    });
+    const t7: AiToolDefinition<{ id: string }, string> = env.ai.tool({
+      description: "local $ref schema",
+      input: localRef,
+      execute: (x: { id: string }) => x.id.toUpperCase(),
+    });
+    const t8: AiToolDefinition<{ id: string }, unknown> = env.ai.tool<{ id: string }>({
+      description: "local $ref 1-arg generic",
+      input: localRef,
+      execute: (x) => x.id.toUpperCase(),
+    });
+    const t9: AiToolDefinition<{ id: string }, string> = env.ai.tool<{ id: string }, string>({
+      description: "local $ref 2-arg generic",
+      input: localRef,
+      execute: (x) => x.id.toUpperCase(),
+    });
+    void [t1, t2, t3, t4, t5, t6, t7, t8, t9];
+
+    // @ts-expect-error contradictory direct shape (input-first) must be rejected
+    void env.ai.tool({ description: "bad1", input: { k: env.ai.schema.string() }, execute: (x: { k: number }) => x.k });
+    // @ts-expect-error contradictory direct shape (execute-first) must be rejected
+    void env.ai.tool({ description: "bad2", execute: (x: { k: number }) => x.k, input: { k: env.ai.schema.string() } });
+    // @ts-expect-error contradictory s.object must be rejected
+    void env.ai.tool({ description: "bad3", input: env.ai.schema.object({ k: env.ai.schema.string() }), execute: (x: { k: number }) => x.k });
+    // @ts-expect-error explicit generic with contradictory direct shape must be rejected
+    void env.ai.tool<{ k: number }>({ description: "bad4", input: { k: env.ai.schema.string() }, execute: (x) => x.k });
+    // @ts-expect-error wrong output generic with AiJsonSchema must be rejected
+    void env.ai.tool<{ id: string }, number>({ description: "bad5", input: typedSchema, execute: (x) => x.id.toUpperCase() });
+  },
+} satisfies SlackWorker;
+`,
+      );
+      const program = ts.createProgram([dtsPath, workerPath], {
+        strict: true,
+        noEmit: true,
+        target: ts.ScriptTarget.ES2022,
+        module: ts.ModuleKind.ESNext,
+        moduleResolution: ts.ModuleResolutionKind.Bundler,
+        skipLibCheck: true,
+        baseUrl: process.cwd(),
+        paths: { "*": ["node_modules/*"] },
+      });
+      const diagnostics = ts
+        .getPreEmitDiagnostics(program)
+        .filter((d) => d.file?.fileName === workerPath || d.file?.fileName === dtsPath);
+      const formatted = diagnostics.map((d) => ts.flattenDiagnosticMessageText(d.messageText, "\n"));
+      expect(formatted).toEqual([]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   test("KV uses milliseconds, expires nonpositive TTLs and clears expiry on replacement", () => {

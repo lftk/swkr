@@ -3,6 +3,11 @@ import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, extname, join, resolve, sep } from "node:path";
 import * as v from "valibot";
 import {
+  BUNDLED_SKILLS_SNAPSHOT_VERSION,
+  validateBundledSkillsSnapshot,
+  type BundledSkillsSnapshot,
+} from "./ai/skill-snapshot.ts";
+import {
   isValidWorkerName,
   MAX_HANDLER_TIMEOUT_MS,
   WORKER_NAME_HINT,
@@ -15,11 +20,130 @@ const NonEmptyTrimmedString = v.pipe(
 );
 
 const NonNegativeSafeInt = v.pipe(v.number(), v.safeInteger(), v.minValue(0));
+const PositiveSafeInt = v.pipe(v.number(), v.safeInteger(), v.minValue(1));
 const PositiveTimeoutMs = v.pipe(
   v.number(),
   v.safeInteger(),
   v.minValue(1),
   v.maxValue(MAX_HANDLER_TIMEOUT_MS),
+);
+
+const AI_PROVIDER_IDS = [
+  "anthropic",
+  "chatgpt",
+  "openai",
+  "google",
+  "openai-compatible",
+] as const;
+export const BUILTIN_AI_PROVIDERS = new Set<string>(AI_PROVIDER_IDS);
+const AiProviderIdSchema = v.picklist(AI_PROVIDER_IDS);
+const AiApiModeSchema = v.picklist(["responses", "chat"]);
+
+const AiModelConfigSchema = v.strictObject({
+  provider: v.optional(NonEmptyTrimmedString),
+  model: NonEmptyTrimmedString,
+  baseUrl: v.optional(NonEmptyTrimmedString),
+  apiKey: v.optional(v.string()),
+  headers: v.optional(v.record(v.string(), v.string())),
+  apiMode: v.optional(AiApiModeSchema),
+  chatgptAccount: v.optional(NonEmptyTrimmedString),
+  supportsStructuredOutputs: v.optional(v.boolean()),
+});
+
+const AiProviderProfileSchema = v.strictObject({
+  provider: AiProviderIdSchema,
+  defaultModel: v.optional(NonEmptyTrimmedString),
+  baseUrl: v.optional(NonEmptyTrimmedString),
+  apiKey: v.optional(v.string()),
+  headers: v.optional(v.record(v.string(), v.string())),
+  apiMode: v.optional(AiApiModeSchema),
+  chatgptAccount: v.optional(NonEmptyTrimmedString),
+  supportsStructuredOutputs: v.optional(v.boolean()),
+});
+
+const AiMcpStdioServerSchema = v.strictObject({
+  transport: v.optional(v.literal("stdio")),
+  command: NonEmptyTrimmedString,
+  args: v.optional(v.array(v.string())),
+  env: v.optional(v.record(v.string(), v.string())),
+  cwd: v.optional(NonEmptyTrimmedString),
+  enabled: v.optional(v.boolean()),
+  required: v.optional(v.boolean()),
+  allowedTools: v.optional(v.array(NonEmptyTrimmedString)),
+  readOnlyTools: v.optional(v.array(NonEmptyTrimmedString)),
+  writeTools: v.optional(v.array(NonEmptyTrimmedString)),
+  trustReadOnlyAnnotations: v.optional(v.boolean()),
+  initTimeoutMs: v.optional(PositiveTimeoutMs),
+});
+
+const AiMcpRemoteServerSchema = v.strictObject({
+  transport: v.picklist(["http", "sse"]),
+  url: v.pipe(
+    NonEmptyTrimmedString,
+    v.check((u) => {
+      try {
+        const parsed = new URL(u);
+        return parsed.protocol === "http:" || parsed.protocol === "https:";
+      } catch {
+        return false;
+      }
+    }, "must be a valid http(s) URL"),
+  ),
+  headers: v.optional(v.record(v.string(), v.string())),
+  enabled: v.optional(v.boolean()),
+  required: v.optional(v.boolean()),
+  allowedTools: v.optional(v.array(NonEmptyTrimmedString)),
+  readOnlyTools: v.optional(v.array(NonEmptyTrimmedString)),
+  writeTools: v.optional(v.array(NonEmptyTrimmedString)),
+  trustReadOnlyAnnotations: v.optional(v.boolean()),
+  initTimeoutMs: v.optional(PositiveTimeoutMs),
+});
+
+const AiMcpServerSchema = v.union([AiMcpStdioServerSchema, AiMcpRemoteServerSchema]);
+
+const AiProvidersRecordSchema = v.pipe(
+  v.record(NonEmptyTrimmedString, AiProviderProfileSchema),
+  v.check(
+    (providers) => Object.keys(providers).every((k) => !BUILTIN_AI_PROVIDERS.has(k)),
+    "provider profile names cannot reuse built-in provider IDs (anthropic, chatgpt, openai, google, openai-compatible)",
+  ),
+);
+
+export const AiConfigSchema = v.strictObject({
+  model: v.optional(v.union([NonEmptyTrimmedString, AiModelConfigSchema])),
+  system: v.optional(v.string()),
+  maxSteps: v.optional(v.pipe(PositiveSafeInt, v.maxValue(50))),
+  maxRetries: v.optional(v.pipe(NonNegativeSafeInt, v.maxValue(10))),
+  maxOutputTokens: v.optional(PositiveSafeInt),
+  timeoutMs: v.optional(PositiveTimeoutMs),
+  skills: v.optional(v.array(NonEmptyTrimmedString)),
+  mcpServers: v.optional(v.record(NonEmptyTrimmedString, AiMcpServerSchema)),
+  providers: v.optional(AiProvidersRecordSchema),
+});
+
+const BundledSkillRecordSchema = v.strictObject({
+  name: NonEmptyTrimmedString,
+  description: NonEmptyTrimmedString,
+  content: v.string(),
+  disableModelInvocation: v.optional(v.boolean()),
+  allowedTools: v.optional(v.array(NonEmptyTrimmedString)),
+  files: v.record(v.string(), v.string()),
+});
+
+export const BundledSkillsSnapshotSchema = v.pipe(
+  v.strictObject({
+    version: v.literal(BUNDLED_SKILLS_SNAPSHOT_VERSION),
+    skills: v.array(BundledSkillRecordSchema),
+    sizeBytes: NonNegativeSafeInt,
+  }),
+  v.check((snapshot) => {
+    try {
+      validateBundledSkillsSnapshot(snapshot);
+      return true;
+    } catch {
+      return false;
+    }
+  }, "invalid bundledSkills snapshot"),
 );
 
 const CronExpressionSchema = v.pipe(
@@ -53,6 +177,7 @@ const WorkerConfigSchema = v.strictObject({
       crons: v.optional(v.array(CronExpressionSchema)),
     }),
   ),
+  ai: v.optional(AiConfigSchema),
 });
 
 const InstalledWorkerSchema = v.object({
@@ -62,6 +187,8 @@ const InstalledWorkerSchema = v.object({
   installedAt: v.string(),
   scheduledCrons: v.array(v.string()),
   sizeBytes: NonNegativeSafeInt,
+  bundleSha256: v.optional(NonEmptyTrimmedString),
+  bundledSkills: v.optional(BundledSkillsSnapshotSchema),
   config: WorkerConfigSchema,
 });
 
@@ -89,6 +216,24 @@ export function installationStamp(dir: string): string | undefined {
   return stat && `${stat.ino}:${stat.mtimeNs}`;
 }
 
+export function validateInstalledWorkerMeta(
+  raw: unknown,
+  expectedDirName: string,
+  label = "meta.json",
+): InstalledWorkerMeta {
+  const result = v.safeParse(InstalledWorkerSchema, raw);
+  if (!result.success) throw new Error(`${label}: ${result.issues[0]!.message}`);
+  const meta = result.output;
+  if (
+    meta.name !== expectedDirName ||
+    meta.config.name !== meta.name ||
+    meta.config.main !== "main.js"
+  ) {
+    throw new Error(label + ": inconsistent installed Worker name or entry");
+  }
+  return meta;
+}
+
 export function readInstalledWorker(dir: string, strict = false) {
   const stamp = installationStamp(dir);
   if (!stamp) return;
@@ -108,16 +253,7 @@ export function readInstalledWorker(dir: string, strict = false) {
     !("installedAt" in raw || ("sourceDir" in raw && "config" in raw))
   )
     return;
-  const result = v.safeParse(InstalledWorkerSchema, raw);
-  if (!result.success) throw new Error(`${path}: ${result.issues[0]!.message}`);
-  const meta = result.output;
-  if (
-    meta.name !== basename(dir) ||
-    meta.config.name !== meta.name ||
-    meta.config.main !== "main.js"
-  ) {
-    throw new Error(path + ": inconsistent installed Worker name or entry");
-  }
+  const meta = validateInstalledWorkerMeta(raw, basename(dir), path);
   return { meta, stamp };
 }
 
@@ -139,7 +275,14 @@ function readDirConfig(dir: string): SlackWorkerConfig | undefined {
 
 export type WorkerProjectInfo =
   | { kind: "source"; projectDir: string; config?: SlackWorkerConfig }
-  | { kind: "installed"; projectDir: string; config: SlackWorkerConfig; stamp: string };
+  | {
+      kind: "installed";
+      projectDir: string;
+      config: SlackWorkerConfig;
+      stamp: string;
+      bundleSha256?: string;
+      bundledSkills?: BundledSkillsSnapshot;
+    };
 
 export function findWorkerProject(workerDirOrEntry: string): WorkerProjectInfo {
   const abs = resolve(workerDirOrEntry);
@@ -203,6 +346,8 @@ export function findWorkerProject(workerDirOrEntry: string): WorkerProjectInfo {
       config: installation.meta.config,
       kind: "installed",
       stamp: installation.stamp,
+      bundleSha256: installation.meta.bundleSha256,
+      bundledSkills: installation.meta.bundledSkills,
     };
   }
   return { projectDir: dir, config: undefined, kind: "source" };

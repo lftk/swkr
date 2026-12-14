@@ -1,6 +1,6 @@
 {
   "name": "@lftk/swkr",
-  "version": "0.1.0-alpha.2",
+  "version": "0.1.0-alpha.3",
   "private": true,
   "packageManager": "bun@1.4.5",
   "description": "Event-driven Slack automation runtime inspired by Cloudflare Workers",
@@ -12,7 +12,7 @@
   },
   "scripts": {
     "test": "bun test",
-    "typecheck": "tsc --noEmit && tsc -p examples/echo && tsc -p examples/lyrics-status",
+    "typecheck": "tsc --noEmit && tsc -p examples/echo && tsc -p examples/lyrics-status && tsc -p examples/unread-digest",
     "dev": "bun run src/cli.ts",
     "dev:daemon": "bun run src/cli.ts daemon",
     "build": "bun run build:swkr",
@@ -21,10 +21,21 @@
     "publish:npm": "bun run scripts/publish-npm.ts"
   },
   "dependencies": {
+    "@4meta5/skill-loader": "^0.5.3",
+    "@ai-sdk/anthropic": "^4.0.120",
+    "@ai-sdk/google": "^4.0.139",
+    "@ai-sdk/mcp": "^2.0.115",
+    "@ai-sdk/openai": "^4.0.134",
+    "@ai-sdk/openai-compatible": "^3.0.105",
+    "ai": "^7.1.5",
+    "ajv": "^8.20.0",
     "commander": "^15.1.0",
     "croner": "^11.1.0",
+    "eventsource-parser": "^3",
     "hono": "^5.0.2",
-    "valibot": "^1.6.0"
+    "jose": "^6",
+    "valibot": "^1.6.0",
+    "zod": "^4.0.0"
   },
   "devDependencies": {
     "@slack/types": "^3.4.0",

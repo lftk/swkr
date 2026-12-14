@@ -386,6 +386,7 @@ function isIgnoredWatchPath(relPath: string): boolean {
   return (
     relPath.includes("node_modules") ||
     relPath.includes(".git") ||
+    relPath.includes(".swkr-load-") ||
     relPath.endsWith(".d.ts") ||
     relPath.endsWith("~") ||
     relPath.endsWith(".swp") ||

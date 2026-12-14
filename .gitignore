@@ -3,6 +3,7 @@ dist/
 *.db
 *.db-shm
 *.db-wal
+*.db-journal
 *.bun-build
 .*.bun-build
 .env

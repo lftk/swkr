@@ -9,7 +9,10 @@ import {
 } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
+import * as v from "valibot";
+import type { AiWorkerConfig } from "./sdk/index.ts";
 import type { SlackCredentials } from "./slack/index.ts";
+import { AiConfigSchema } from "./worker-config.ts";
 
 export interface SwkrConfig {
   homeDir: string;
@@ -17,6 +20,18 @@ export interface SwkrConfig {
   dbPath: string;
   credentialsPath: string;
   socketPath: string;
+  ai?: AiWorkerConfig;
+  aiConfigError?: string;
+  /** True only when `ai` was supplied programmatically via overrides (not loaded from disk). */
+  aiOverridden?: boolean;
+}
+
+interface RawConfigFile {
+  workersDir?: string;
+  dbPath?: string;
+  credentialsPath?: string;
+  socketPath?: string;
+  ai?: unknown;
 }
 
 interface CredentialsFile {
@@ -43,13 +58,45 @@ function resolveConfiguredPath(
   return resolve(fallback);
 }
 
+function parseGlobalAiConfig(rawAi: unknown, configPath: string): {
+  ai?: AiWorkerConfig;
+  error?: string;
+} {
+  if (rawAi === undefined) return {};
+  const result = v.safeParse(AiConfigSchema, rawAi);
+  if (!result.success) {
+    const issue = result.issues[0]!;
+    const field = v.getDotPath(issue) ?? "ai";
+    return { error: `${configPath}: invalid ai.${field}: ${issue.message}` };
+  }
+  return { ai: result.output };
+}
+
+export function loadGlobalAiConfig(homeDir: string): {
+  ai?: AiWorkerConfig;
+  error?: string;
+} {
+  const configPath = join(resolve(homeDir), "config.json");
+  if (!existsSync(configPath)) return {};
+  try {
+    const parsed = JSON.parse(readFileSync(configPath, "utf8")) as RawConfigFile;
+    return parseGlobalAiConfig(parsed.ai, configPath);
+  } catch (err) {
+    return {
+      error: `${configPath}: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+}
+
 export function loadConfig(overrides?: Partial<SwkrConfig>): SwkrConfig {
   const homeDir = resolve(overrides?.homeDir ?? getDefaultHomeDir());
   const configPath = join(homeDir, "config.json");
 
-  let fileConfig: Partial<SwkrConfig> = {};
+  let fileConfig: RawConfigFile = {};
+  let aiResult: { ai?: AiWorkerConfig; error?: string } = {};
   if (existsSync(configPath)) {
-    fileConfig = JSON.parse(readFileSync(configPath, "utf8")) as Partial<SwkrConfig>;
+    fileConfig = JSON.parse(readFileSync(configPath, "utf8")) as RawConfigFile;
+    aiResult = parseGlobalAiConfig(fileConfig.ai, configPath);
   }
 
   return {
@@ -78,6 +125,12 @@ export function loadConfig(overrides?: Partial<SwkrConfig>): SwkrConfig {
       homeDir,
       join(homeDir, "run", "swkr.sock"),
     ),
+    ...(overrides?.ai !== undefined
+      ? { ai: overrides.ai, aiOverridden: true }
+      : aiResult.ai !== undefined
+        ? { ai: aiResult.ai }
+        : {}),
+    ...(overrides?.ai === undefined && aiResult.error ? { aiConfigError: aiResult.error } : {}),
   };
 }
 

@@ -10,6 +10,7 @@ const READ_ONLY_EXACT_METHODS = new Set([
   "users.lookupByEmail",
   "conversations.members",
   "chat.getPermalink",
+  "subscriptions.thread.getView",
 ]);
 
 const READ_ONLY_SUFFIXES = [

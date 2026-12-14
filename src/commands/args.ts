@@ -8,7 +8,7 @@ import { isValidWorkerName, WORKER_NAME_HINT } from "../sdk/index.ts";
 import { curlInstructions } from "./auth-input.ts";
 
 const options = {
-  "--account": ["<id>", "Select a Slack account."],
+  "--account": ["<id>", "Select an account for this command."],
   "--worker": ["<name>", "Override the Worker name from the current project."],
   "--name": ["<name>", "Set the Worker name."],
   "--start": ["", "Start the daemon if needed and verify activation."],
@@ -53,6 +53,12 @@ const groups: Record<string, CommandSpec[]> = {
       description: "Remove a configured Slack account from local credentials.",
       args: ["<account>"],
     },
+  ],
+  "ChatGPT subscription": [
+    { name: "openai login", description: "Sign in with ChatGPT in a browser.", flags: ["--account"] },
+    { name: "openai status", description: "List local ChatGPT sessions.", flags: ["--json"] },
+    { name: "openai models", description: "List available ChatGPT models.", flags: ["--account"] },
+    { name: "openai logout", description: "Sign out of ChatGPT.", flags: ["--account"] },
   ],
   Development: [
     { name: "new", description: "Create a Worker project.", args: ["<dir>"], flags: ["--name"] },

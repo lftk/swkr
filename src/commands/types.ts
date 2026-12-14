@@ -28,6 +28,16 @@ export function renderAmbientDts(config?: SlackWorkerConfig): string {
 // Provides global ambient types for Slack Workers — no runtime SDK import required.
 
 ${ambientBody}
+
+declare module "*.md" {
+  const content: string;
+  export default content;
+}
+
+declare module "*.txt" {
+  const content: string;
+  export default content;
+}
 `;
 }
 

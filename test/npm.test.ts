@@ -81,6 +81,10 @@ test("npm manifests ship a Node launcher and four version-pinned native packages
       "Hexagon",
       "Yusuke Wada",
       "Fabian Hiller",
+      "Vercel, Inc.",
+      "Stefan Terdell",
+      "Evgeny Poberezkin",
+      "Amar Singh",
     ]) {
       expect(notices).toContain(item);
     }

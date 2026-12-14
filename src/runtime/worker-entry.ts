@@ -1,7 +1,13 @@
-import type { SlackFrame } from "../slack/event.ts";
 import { AsyncLocalStorage } from "node:async_hooks";
+import type { AiResolvedRuntimeConfig } from "../ai/config-merge.ts";
+import type { WorkerStdioBridge } from "../ai/mcp.ts";
+import type { WorkerAiRuntime } from "../ai/runtime.ts";
+import { aiSchemaBuilder } from "../ai/schema-builder.ts";
+import type { SlackFrame } from "../slack/event.ts";
 import {
   extractManifest,
+  type AiBinding,
+  type AiToolDefinition,
   type SlackAccountClient,
   type SlackBinding,
   type SlackExecutionContext,
@@ -20,14 +26,31 @@ declare var self: Worker;
 
 const callContext = new AsyncLocalStorage<string>();
 const accountContext = new AsyncLocalStorage<string>();
+const rpcSignalContext = new AsyncLocalStorage<AbortSignal>();
 
 let loadedWorker: SlackWorker<SlackFrame> | null = null;
 let envProxy: SlackWorkerEnv | null = null;
 let currentVars: Readonly<Record<string, string | undefined>> = {};
+let currentAiConfig: AiResolvedRuntimeConfig | null = null;
+let currentDefaultAccount: string | undefined;
 let rpcSeq = 1;
+let mcpReqSeq = 1;
 const pendingRpc = new Map<string, { resolve: (v: unknown) => void; reject: (e: Error) => void }>();
+const pendingMcpAcks = new Map<string, { resolve: () => void; reject: (e: Error) => void }>();
+const mcpStdioSubscribers = new Map<
+  string,
+  {
+    onMessage(line: string): void;
+    onError(error: string): void;
+    onClosed(reason?: string): void;
+  }
+>();
 const backgroundTasks = new Set<Promise<unknown>>();
 const activeAborts = new Map<string, AbortController>();
+
+let aiRuntimePromise: Promise<WorkerAiRuntime> | null = null;
+let aiRuntimeInstance: WorkerAiRuntime | null = null;
+let workerShuttingDown = false;
 
 const rawConsole = {
   log: console.log.bind(console),
@@ -94,24 +117,188 @@ function callHost<M extends EnvRpcMethod>(
 ): Promise<EnvRpcMap[M]["result"]> {
   const callId = callContext.getStore();
   if (!callId) return Promise.reject(new Error("RPC outside a Worker call"));
+  const subSignal = rpcSignalContext.getStore();
+  if (subSignal?.aborted) {
+    return Promise.reject(subSignal.reason ?? new Error("RPC aborted"));
+  }
   const rpcId = `rpc-${rpcSeq++}`;
   return new Promise<EnvRpcMap[M]["result"]>((resolve, reject) => {
+    const onSubAbort = () => {
+      if (!pendingRpc.has(rpcId)) return;
+      pendingRpc.delete(rpcId);
+      postToHost({ type: "cancel_rpc", rpcId });
+      reject(subSignal?.reason ?? new Error("RPC aborted"));
+    };
+    if (subSignal) {
+      subSignal.addEventListener("abort", onSubAbort, { once: true });
+    }
     pendingRpc.set(rpcId, {
-      resolve: resolve as (v: unknown) => void,
-      reject,
+      resolve: (v: unknown) => {
+        subSignal?.removeEventListener("abort", onSubAbort);
+        resolve(v as EnvRpcMap[M]["result"]);
+      },
+      reject: (e: Error) => {
+        subSignal?.removeEventListener("abort", onSubAbort);
+        reject(e);
+      },
     });
     postToHost({ type: "env_call", callId, rpcId, method, args });
   });
 }
 
-function createExecutionContext(callId: string): { ctx: SlackExecutionContext; done: () => void } {
+function sendMcpBridgeRequest(
+  build: (reqId: string) => WorkerToHostMessage,
+  signal?: AbortSignal,
+): Promise<void> {
+  if (signal?.aborted) {
+    return Promise.reject(signal.reason ?? new Error("MCP request aborted"));
+  }
+  const reqId = `mcp-req-${mcpReqSeq++}`;
+  return new Promise<void>((resolve, reject) => {
+    const onAbort = () => {
+      pendingMcpAcks.delete(reqId);
+      reject(signal?.reason ?? new Error("MCP request aborted"));
+    };
+    if (signal) {
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+    pendingMcpAcks.set(reqId, {
+      resolve: () => {
+        signal?.removeEventListener("abort", onAbort);
+        resolve();
+      },
+      reject: (err) => {
+        signal?.removeEventListener("abort", onAbort);
+        reject(err);
+      },
+    });
+    postToHost(build(reqId));
+  });
+}
+
+const workerStdioBridge: WorkerStdioBridge = {
+  open(req) {
+    return sendMcpBridgeRequest((reqId) => ({
+      type: "mcp_stdio_open",
+      reqId,
+      connectionId: req.connectionId,
+      serverName: req.serverName,
+      command: req.command,
+      args: req.args,
+      env: req.env,
+      cwd: req.cwd,
+    }));
+  },
+  send(connectionId, line, signal) {
+    return sendMcpBridgeRequest(
+      (reqId) => ({
+        type: "mcp_stdio_send",
+        reqId,
+        connectionId,
+        line,
+      }),
+      signal,
+    );
+  },
+  close(connectionId) {
+    return sendMcpBridgeRequest((reqId) => ({
+      type: "mcp_stdio_close",
+      reqId,
+      connectionId,
+    }));
+  },
+  subscribe(connectionId, handlers) {
+    mcpStdioSubscribers.set(connectionId, handlers);
+    return () => {
+      if (mcpStdioSubscribers.get(connectionId) === handlers) {
+        mcpStdioSubscribers.delete(connectionId);
+      }
+    };
+  },
+};
+
+function getOrLoadAiRuntime(slack: SlackBinding): Promise<WorkerAiRuntime> {
+  if (workerShuttingDown) {
+    return Promise.reject(new Error("Worker is shutting down"));
+  }
+  if (aiRuntimeInstance) return Promise.resolve(aiRuntimeInstance);
+  if (!aiRuntimePromise) {
+    aiRuntimePromise = (async () => {
+      if (!currentAiConfig) {
+        throw new Error("AI runtime configuration not initialized");
+      }
+      // True dynamic import: non-AI Workers never initialize AI SDK modules.
+      const { WorkerAiRuntime } = await import("../ai/runtime.ts");
+      const instance = new WorkerAiRuntime({
+        runtimeConfig: currentAiConfig,
+        defaultAccount: currentDefaultAccount,
+        getVars: () => currentVars,
+        getActiveCallContext: () => {
+          const callId = callContext.getStore();
+          if (!callId) return null;
+          const controller = activeAborts.get(callId);
+          if (!controller) return null;
+          return {
+            callId,
+            signal: controller.signal,
+            accountId: accountContext.getStore(),
+          };
+        },
+        runWithRpcSignal: <T>(signal: AbortSignal, fn: () => Promise<T>) =>
+          rpcSignalContext.run(signal, fn),
+        markExternalEffect: () => callHost("runtime.markExternalEffect", []),
+        slack,
+        stdioBridge: workerStdioBridge,
+        logWarn: (message) => {
+          postToHost({ type: "log", level: "warn", message });
+        },
+      });
+      if (workerShuttingDown) {
+        await instance.close().catch(() => {});
+        throw new Error("Worker shut down while initializing AI runtime");
+      }
+      aiRuntimeInstance = instance;
+      return instance;
+    })().catch((err) => {
+      aiRuntimePromise = null;
+      throw err;
+    });
+  }
+  return aiRuntimePromise;
+}
+
+function createAiBinding(slack: SlackBinding): AiBinding {
+  return {
+    schema: aiSchemaBuilder,
+    tool: ((def: AiToolDefinition<any, any>) => def) as AiBinding["tool"],
+    async run(options) {
+      const runtime = await getOrLoadAiRuntime(slack);
+      return runtime.run(options);
+    },
+    async listSkills() {
+      const runtime = await getOrLoadAiRuntime(slack);
+      return runtime.listSkills();
+    },
+    async listMcpTools(serverNames) {
+      const runtime = await getOrLoadAiRuntime(slack);
+      return runtime.listMcpTools(serverNames);
+    },
+  };
+}
+
+function createExecutionContext(
+  callId: string,
+  meta: { accountId: string | null; selfUserId: string | null },
+): { ctx: SlackExecutionContext; done: () => void } {
   const controller = new AbortController();
   activeAborts.set(callId, controller);
   let finished = false;
   let pending = 0;
 
-  const ctx: SlackExecutionContext = {
+  const ctx: SlackExecutionContext = Object.freeze({
     signal: controller.signal,
+    accountId: meta.accountId,
+    selfUserId: meta.selfUserId,
     waitUntil(promise: Promise<unknown>) {
       pending++;
       postToHost({ type: "background", callId, delta: 1 });
@@ -130,7 +317,7 @@ function createExecutionContext(callId: string): { ctx: SlackExecutionContext; d
         });
       backgroundTasks.add(wrapped);
     },
-  };
+  });
 
   return {
     ctx,
@@ -198,12 +385,14 @@ function createSlackBinding(): SlackBinding {
 }
 
 function createEnvProxy(workerName: string): SlackWorkerEnv {
+  const slack = createSlackBinding();
   return {
     workerName,
     get vars() {
       return currentVars;
     },
-    slack: createSlackBinding(),
+    slack,
+    ai: createAiBinding(slack),
     kv: {
       get: <T = unknown>(key: string) => callHost("kv.get", [key]) as Promise<T | null>,
       set: (key, value, opts) => callHost("kv.set", [key, value, opts]),
@@ -224,6 +413,10 @@ function createEnvProxy(workerName: string): SlackWorkerEnv {
 }
 
 async function runCall(callId: string, fn: () => Promise<void> | void): Promise<void> {
+  const ownsAbort = !activeAborts.has(callId);
+  if (ownsAbort) {
+    activeAborts.set(callId, new AbortController());
+  }
   try {
     await callContext.run(callId, fn);
     postToHost({ type: "call_done", callId, ok: true });
@@ -241,22 +434,27 @@ async function runCall(callId: string, fn: () => Promise<void> | void): Promise<
       type: "call_done",
       callId,
       ok: false,
-      error: err instanceof Error ? (err.stack ?? err.message) : String(err),
+      error: err instanceof Error && err.stack ? err.stack : String(err),
       errorCode,
       retryAfterSec,
     });
+  } finally {
+    if (ownsAbort) {
+      activeAborts.delete(callId);
+    }
   }
 }
 
 async function runHandlerCall(
   callId: string,
+  meta: { accountId: string | null; selfUserId: string | null },
   fn: (
     worker: SlackWorker<SlackFrame>,
     env: SlackWorkerEnv,
     ctx: SlackExecutionContext,
   ) => Promise<void> | void,
 ): Promise<void> {
-  const { ctx, done } = createExecutionContext(callId);
+  const { ctx, done } = createExecutionContext(callId, meta);
   try {
     await runCall(callId, async () => {
       if (!loadedWorker || !envProxy) throw new Error("Worker not loaded");
@@ -265,6 +463,20 @@ async function runHandlerCall(
   } finally {
     done();
   }
+}
+
+async function closeAiRuntimeBounded(budgetMs = 1_200): Promise<void> {
+  workerShuttingDown = true;
+  if (!aiRuntimeInstance && !aiRuntimePromise) return;
+  const cleanupTask = (async () => {
+    const runtime =
+      aiRuntimeInstance ??
+      (aiRuntimePromise ? await aiRuntimePromise.catch(() => null) : null);
+    if (runtime) {
+      await runtime.close().catch(() => {});
+    }
+  })();
+  await Promise.race([cleanupTask, Bun.sleep(Math.max(50, budgetMs))]);
 }
 
 self.onmessage = async (ev: { data: HostToWorkerMessage }) => {
@@ -289,6 +501,30 @@ self.onmessage = async (ev: { data: HostToWorkerMessage }) => {
       return;
     }
 
+    case "mcp_stdio_ack": {
+      const pending = pendingMcpAcks.get(msg.reqId);
+      if (!pending) return;
+      pendingMcpAcks.delete(msg.reqId);
+      if (msg.ok) pending.resolve();
+      else pending.reject(new Error(msg.error));
+      return;
+    }
+
+    case "mcp_stdio_message": {
+      mcpStdioSubscribers.get(msg.connectionId)?.onMessage(msg.line);
+      return;
+    }
+
+    case "mcp_stdio_error": {
+      mcpStdioSubscribers.get(msg.connectionId)?.onError(msg.error);
+      return;
+    }
+
+    case "mcp_stdio_closed": {
+      mcpStdioSubscribers.get(msg.connectionId)?.onClosed(msg.reason);
+      return;
+    }
+
     case "cancel":
       activeAborts.get(msg.callId)?.abort("timeout");
       return;
@@ -299,6 +535,11 @@ self.onmessage = async (ev: { data: HostToWorkerMessage }) => {
       return;
     case "set_vars": {
       currentVars = Object.freeze({ ...msg.vars });
+      return;
+    }
+    case "set_ai_config": {
+      currentAiConfig = msg.config;
+      currentDefaultAccount = msg.defaultAccount;
       return;
     }
 
@@ -317,7 +558,7 @@ self.onmessage = async (ev: { data: HostToWorkerMessage }) => {
         postToHost({
           type: "loaded",
           ok: false,
-          error: err instanceof Error ? (err.stack ?? err.message) : String(err),
+          error: err instanceof Error && err.stack ? err.stack : String(err),
         });
       }
       return;
@@ -335,7 +576,7 @@ self.onmessage = async (ev: { data: HostToWorkerMessage }) => {
     case "dispatch_event": {
       const { event, accountId, selfUserId } = msg;
       await accountContext.run(accountId, () =>
-        runHandlerCall(msg.callId, (worker, env, ctx) =>
+        runHandlerCall(msg.callId, { accountId, selfUserId }, (worker, env, ctx) =>
           worker.slack?.(event, env, Object.freeze({ ...ctx, accountId, selfUserId })),
         ),
       );
@@ -343,46 +584,79 @@ self.onmessage = async (ev: { data: HostToWorkerMessage }) => {
     }
 
     case "dispatch_timer": {
-      await runHandlerCall(msg.callId, async (worker, env, ctx) => {
-        if (!worker.timer) {
-          const err = new Error(
-            `Worker has no timer() handler for timer "${msg.timer.key}"`,
-          ) as Error & {
-            code?: string;
-          };
-          err.code = "BLOCKED";
-          throw err;
-        }
-        await worker.timer(msg.timer, env, ctx);
-      });
+      await runHandlerCall(
+        msg.callId,
+        { accountId: msg.accountId, selfUserId: msg.selfUserId },
+        async (worker, env, ctx) => {
+          if (!worker.timer) {
+            const err = new Error(
+              `Worker has no timer() handler for timer "${msg.timer.key}"`,
+            ) as Error & {
+              code?: string;
+            };
+            err.code = "BLOCKED";
+            throw err;
+          }
+          await worker.timer(msg.timer, env, ctx);
+        },
+      );
       return;
     }
 
     case "dispatch_cron": {
-      await runHandlerCall(msg.callId, async (worker, env, ctx) => {
-        if (typeof worker.scheduled === "function") {
-          const controller: SlackScheduledController = {
-            cron: msg.expression,
-            scheduledTime: msg.scheduledTime,
-          };
-          await worker.scheduled(controller, env, ctx);
-        } else {
-          throw new Error(`Worker has no scheduled handler for "${msg.expression}"`);
-        }
-      });
+      await runHandlerCall(
+        msg.callId,
+        { accountId: msg.accountId, selfUserId: msg.selfUserId },
+        async (worker, env, ctx) => {
+          if (typeof worker.scheduled === "function") {
+            const controller: SlackScheduledController = {
+              cron: msg.expression,
+              scheduledTime: msg.scheduledTime,
+            };
+            await worker.scheduled(controller, env, ctx);
+          } else {
+            throw new Error(`Worker has no scheduled handler for "${msg.expression}"`);
+          }
+        },
+      );
       return;
     }
 
     case "shutdown": {
+      // Immediately reject any new AI runtime / MCP opens as soon as shutdown starts.
+      workerShuttingDown = true;
       await runCall(msg.callId, async () => {
-        for (const controller of activeAborts.values()) {
-          controller.abort("shutdown");
+        for (const [id, controller] of activeAborts.entries()) {
+          if (id !== msg.callId) controller.abort("shutdown");
         }
-        if (backgroundTasks.size > 0) {
-          await Promise.allSettled([...backgroundTasks]);
-        }
-        if (loadedWorker?.shutdown && envProxy) {
-          await loadedWorker.shutdown(envProxy, { reason: msg.reason ?? "shutdown" });
+        const hasAiWork = aiRuntimeInstance !== null || aiRuntimePromise !== null;
+        const totalBudget = msg.timeoutMs ?? 5_000;
+        const aiReserveMs = hasAiWork ? Math.min(1_200, Math.floor(totalBudget / 3)) : 0;
+        const hookDeadline = Date.now() + Math.max(200, totalBudget - aiReserveMs - 100);
+        try {
+          if (backgroundTasks.size > 0) {
+            if (hasAiWork) {
+              const remaining = Math.max(0, hookDeadline - Date.now());
+              await Promise.race([Promise.allSettled([...backgroundTasks]), Bun.sleep(remaining)]);
+            } else {
+              await Promise.allSettled([...backgroundTasks]);
+            }
+          }
+          if (loadedWorker?.shutdown && envProxy) {
+            if (hasAiWork) {
+              const remaining = Math.max(0, hookDeadline - Date.now());
+              await Promise.race([
+                loadedWorker.shutdown(envProxy, { reason: msg.reason ?? "shutdown" }),
+                Bun.sleep(remaining),
+              ]);
+            } else {
+              await loadedWorker.shutdown(envProxy, { reason: msg.reason ?? "shutdown" });
+            }
+          }
+        } finally {
+          if (hasAiWork) {
+            await closeAiRuntimeBounded(aiReserveMs);
+          }
         }
       });
       return;

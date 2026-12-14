@@ -13,6 +13,7 @@ import { runSecretCommand } from "./commands/secret.ts";
 import { printStatus } from "./commands/status.ts";
 import {
   installWorker,
+  prepareInstallPlan,
   workerDirectory,
   uninstallWorker,
   scaffoldWorker,
@@ -78,6 +79,13 @@ async function main(): Promise<void> {
       return runSecretCommand(command, loadConfig(), (fn) => withRepo((repo) => fn(repo)));
     case "logs":
       return runLogsCommand(command, loadConfig(), (fn) => withRepo((repo) => fn(repo)));
+    case "openai login":
+    case "openai status":
+    case "openai models":
+    case "openai logout": {
+      const { runOpenAICommand } = await import("./commands/openai.ts");
+      return runOpenAICommand(command, loadConfig().homeDir);
+    }
     case "auth import":
       return runAuthImport(flags.get("--account"));
     case "auth status":
@@ -126,8 +134,17 @@ async function handleInstall({ args, flags }: CommandArgs): Promise<void> {
 
   const ipc = new DaemonIpcClient(config.socketPath);
   const before = (await assertDaemonMatchesLocal(ipc, config))?.health ?? null;
+  const prepared = await prepareInstallPlan(sourceArg, {
+    nameOverride: flags.get("--name"),
+  });
+  if (before && !(before.capabilities ?? []).includes("ai-v1") && prepared.requiresAiCapability) {
+    throw new Error(
+      `Running daemon (pid=${before.pid}) does not support AI Workers or bundled skills (missing capability "ai-v1"). Run "swkr restart" before installing.`,
+    );
+  }
   const res = await installWorker(sourceArg, config.workersDir, {
     nameOverride: flags.get("--name"),
+    prepared,
   });
   const health = await ipc.health(true);
   if (health?.pid !== before?.pid) checkDaemonVersion(health);

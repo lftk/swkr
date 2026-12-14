@@ -10,8 +10,9 @@ import {
   unlinkSync,
   writeFileSync,
 } from "node:fs";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
+import { buildProjectSkillsSnapshot } from "../ai/skill-snapshot.ts";
 import {
   extractManifest,
   isValidWorkerName,
@@ -22,6 +23,7 @@ import {
 } from "../sdk/index.ts";
 import { parseCronExpression } from "../runtime/cron.ts";
 import {
+  validateInstalledWorkerMeta,
   type InstalledWorkerMeta,
   readInstalledWorker,
   findWorkerProject,
@@ -112,27 +114,81 @@ export function scaffoldWorker(targetDir: string, opts?: { name?: string }) {
   );
   writeFileSync(
     gitignorePath,
-    "node_modules/\n.env\n.env.*\n!.env.example\n.swkr/\ncredentials.json\n*.log\n.DS_Store\n",
+    "node_modules/\n.env\n.env.*\n!.env.example\n.swkr/\ncredentials.json\nchatgpt.db*\n*.log\n.DS_Store\n",
   );
   writeFileSync(mainPath, renderScaffoldMain());
 
   return { workerName, targetDir: absDir };
 }
 
-export async function installWorker(
+export interface PreparedInstallPlan {
+  sourceDir: string;
+  entryFile: string;
+  suggestedName: string;
+  config?: SlackWorkerConfig;
+  sourceProject: boolean;
+  effectiveConfig: SlackWorkerConfig;
+  bundledSkills?: Awaited<ReturnType<typeof buildProjectSkillsSnapshot>>;
+  requiresAiCapability: boolean;
+}
+
+export async function prepareInstallPlan(
   sourcePath: string,
-  workersDir: string,
   opts: { nameOverride?: string } = {},
-): Promise<InstallResult> {
+): Promise<PreparedInstallPlan> {
   const { sourceDir, entryFile, suggestedName, config, sourceProject } =
     resolveInstallSource(sourcePath);
-  const bundleCode = await bundleWorkerEntry(entryFile);
-
   const effectiveConfig: SlackWorkerConfig = { ...(config ?? {}) };
   if (opts.nameOverride !== undefined) {
     assertWorkerName(opts.nameOverride);
     effectiveConfig.name = opts.nameOverride;
   }
+  assertInstalledMcpConfigSafe(effectiveConfig);
+
+  const bundledSkills = await buildProjectSkillsSnapshot(
+    sourceDir,
+    effectiveConfig.ai?.skills ?? [],
+    (msg) => console.warn(`[swkr] ${msg}`),
+  );
+  const requiresAiCapability = effectiveConfig.ai !== undefined || bundledSkills !== undefined;
+
+  return {
+    sourceDir,
+    entryFile,
+    suggestedName,
+    config,
+    sourceProject,
+    effectiveConfig,
+    bundledSkills,
+    requiresAiCapability,
+  };
+}
+
+function assertInstalledMcpConfigSafe(config: SlackWorkerConfig): void {
+  const servers = config.ai?.mcpServers;
+  if (!servers) return;
+  for (const [name, server] of Object.entries(servers)) {
+    if ("command" in server && server.cwd !== undefined) {
+      const trimmed = server.cwd.trim();
+      const isHome = trimmed === "~" || trimmed.startsWith("~/") || trimmed.startsWith("~\\");
+      if (!isHome && !isAbsolute(trimmed)) {
+        throw new Error(
+          `MCP server "${name}" uses relative cwd "${server.cwd}". Installed Workers require an absolute or ~/ cwd.`,
+        );
+      }
+    }
+  }
+}
+
+export async function installWorker(
+  sourcePath: string,
+  workersDir: string,
+  opts: { nameOverride?: string; prepared?: PreparedInstallPlan } = {},
+): Promise<InstallResult> {
+  const plan = opts.prepared ?? (await prepareInstallPlan(sourcePath, opts));
+  const { sourceDir, entryFile, suggestedName, config, sourceProject, effectiveConfig, bundledSkills } =
+    plan;
+  const bundleCode = await bundleWorkerEntry(entryFile);
 
   mkdirSync(workersDir, { recursive: true, mode: 0o700 });
   const manifest = await validateWorkerBundle(bundleCode, {
@@ -148,6 +204,7 @@ export async function installWorker(
   const replacing = existsSync(targetDir);
   if (replacing) assertManagedInstallation(targetDir);
   const sizeBytes = Buffer.byteLength(bundleCode, "utf8");
+  const bundleSha256 = new Bun.CryptoHasher("sha256").update(bundleCode).digest("hex");
   if (sourceProject && (config || sourceDir === resolve(sourcePath)))
     refreshAmbientDts(sourceDir, config);
   const bundlePath = join(targetDir, "main.js");
@@ -158,15 +215,20 @@ export async function installWorker(
     installedAt: new Date().toISOString(),
     scheduledCrons: manifest.scheduledCrons,
     sizeBytes,
+    bundleSha256,
+    ...(bundledSkills ? { bundledSkills } : {}),
     config: effectiveConfig,
   };
+  const serializedMeta = JSON.stringify(meta, null, 2) + "\n";
+  // Validate the exact serialized metadata with the loader's schema BEFORE replacing any installed files.
+  validateInstalledWorkerMeta(JSON.parse(serializedMeta), manifest.name, `${manifest.name}/meta.json`);
   // Stage both files first. Publishing metadata last signals a complete installation.
   const staging = join(workersDir, "." + crypto.randomUUID());
   const bundleTemp = staging + ".js.tmp";
   const metaTemp = staging + ".json.tmp";
   try {
     writeFileSync(bundleTemp, bundleCode, { flag: "wx", mode: 0o600 });
-    writeFileSync(metaTemp, JSON.stringify(meta, null, 2) + "\n", { flag: "wx", mode: 0o600 });
+    writeFileSync(metaTemp, serializedMeta, { flag: "wx", mode: 0o600 });
     if (!replacing) mkdirSync(targetDir, { mode: 0o700 });
     renameSync(bundleTemp, bundlePath);
     renameSync(metaTemp, join(targetDir, "meta.json"));

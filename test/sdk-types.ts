@@ -1,5 +1,6 @@
 // Compiled by typecheck. Private RTM extensions must preserve the official discriminated union.
-import type { SlackWorker } from "../src/sdk/index.ts";
+import { z } from "zod";
+import type { AiJsonSchema, AiToolDefinition, SlackWorker } from "../src/sdk/index.ts";
 
 export default {
   async slack(event, env, ctx) {
@@ -23,6 +24,252 @@ export default {
         thread_ts: event.thread_ts,
         text: event.text ?? "ok",
       });
+      const aiRes = await env.ai.run({
+        prompt: "Summarize",
+        skills: { pin: ["demo"], discover: false },
+        slackTools: { channels: [event.channel] },
+        mcpServers: false,
+        tools: {
+          lookup: env.ai.tool({
+            description: "Lookup",
+            input: (s) => ({
+              q: s.string().min(1).describe("query"),
+              limit: s.int().min(1).max(20).optional().describe("max results"),
+              mode: s.enum(["fast", "deep"]),
+              tags: s.array(s.string()).optional(),
+              meta: s.object({ source: s.string() }).optional(),
+            }),
+            execute: async (args, toolCtx) => {
+              const q: string = args.q;
+              const limit: number | undefined = args.limit;
+              const mode: "fast" | "deep" = args.mode;
+              const tags: string[] | undefined = args.tags;
+              const source: string | undefined = args.meta?.source;
+              return { q, limit, mode, tags, source, aborted: toolCtx.signal.aborted };
+            },
+          }),
+          zodTool: env.ai.tool({
+            description: "Zod Standard Schema tool",
+            input: z.object({ count: z.number(), label: z.string().optional() }),
+            execute: async ({ count, label }) => {
+              const n: number = count;
+              const l: string | undefined = label;
+              return { n, l };
+            },
+          }),
+          noInput: env.ai.tool({
+            description: "Zero-arg tool",
+            execute: async () => ({ ok: true }),
+          }),
+          objectBuilder: env.ai.tool({
+            description: "Explicit s.object builder",
+            input: (s) => s.object({ k: s.string(), mode: s.enum(["foo", "bar"]) }),
+            execute: (x) => {
+              // @ts-expect-error k is string, not number
+              const badK: number = x.k;
+              // @ts-expect-error mode is "foo" | "bar", not "other"
+              const badMode: "other" = x.mode;
+              void badK;
+              void badMode;
+              return x.k;
+            },
+          }),
+          negativeProbe: env.ai.tool({
+            description: "Shorthand builder must infer concrete types, not any",
+            input: (s) => ({
+              k: s.string(),
+              mode: s.enum(["foo", "bar"]),
+              opt: s.int().optional(),
+            }),
+            execute: (x) => {
+              const okK: string = x.k.toUpperCase();
+              const okMode: "foo" | "bar" = x.mode;
+              // @ts-expect-error k is string, not number
+              const badK: number = x.k;
+              // @ts-expect-error mode is "foo" | "bar", not "other"
+              const badMode: "other" = x.mode;
+              // @ts-expect-error opt is number | undefined, not number
+              const badOpt: number = x.opt;
+              // @ts-expect-error nonexistent method on string
+              x.k.nonexistent();
+              // @ts-expect-error unknown property must fail
+              const missing = x.missing;
+              void okMode;
+              void badK;
+              void badMode;
+              void badOpt;
+              void missing;
+              return okK;
+            },
+          }),
+          reversedValueOrder: env.ai.tool({
+            description: "execute before direct env.ai.schema value infers concrete types",
+            execute: ({ k, mode }) => {
+              const okK: string = k.toUpperCase();
+              const okMode: "foo" | "bar" = mode;
+              // @ts-expect-error k is string, not number
+              const badK: number = k;
+              // @ts-expect-error mode is "foo" | "bar", not "other"
+              const badMode: "other" = mode;
+              void okMode;
+              void badK;
+              void badMode;
+              return okK;
+            },
+            input: env.ai.schema.object({
+              k: env.ai.schema.string(),
+              mode: env.ai.schema.enum(["foo", "bar"]),
+            }),
+          }),
+          reversedShapeOrder: env.ai.tool({
+            description: "execute before direct shape value infers concrete types",
+            execute: ({ k }) => {
+              const okK: string = k.toUpperCase();
+              // @ts-expect-error k is string, not number
+              const badK: number = k;
+              void badK;
+              return okK;
+            },
+            input: { k: env.ai.schema.string() },
+          }),
+          reversedCallbackSafeFallback: env.ai.tool({
+            description: "execute before callback falls back to unknown (never any or never)",
+            execute: ({ k }) => {
+              // @ts-expect-error k is unknown (not never / not any), assigning to number must fail
+              const badK: number = k;
+              return badK;
+            },
+            input: (s) => ({ k: s.string() }),
+          }),
+          rawJsonSchemaTool: env.ai.tool({
+            description: "Raw JSON Schema remains supported",
+            input: {
+              type: "object",
+              additionalProperties: false,
+              required: ["id"],
+              properties: { id: { type: "string" } },
+            },
+            execute: async (input) => input.id,
+          }),
+        },
+        signal: ctx.signal,
+      });
+      const rawInput = {
+        type: "object",
+        properties: { id: { type: "string" } },
+        required: ["id"],
+        additionalProperties: false,
+      };
+      const rawOne: AiToolDefinition<{ id: string }, unknown> = env.ai.tool<{ id: string }>({
+        description: "explicit 1-arg JSON Schema generic",
+        input: rawInput,
+        execute: (x) => x.id.toUpperCase(),
+      });
+      const rawTwo: AiToolDefinition<{ id: string }, string> = env.ai.tool<{ id: string }, string>({
+        description: "explicit 2-arg JSON Schema generic",
+        input: rawInput,
+        execute: (x) => x.id.toUpperCase(),
+      });
+      const typedJsonSchema: AiJsonSchema = {
+        type: "object",
+        properties: { id: { type: "string" } },
+        required: ["id"],
+        additionalProperties: false,
+      };
+      const getSharedSchema = (): AiJsonSchema => typedJsonSchema;
+      const localRefSchema = {
+        $ref: "#/definitions/item",
+        definitions: { item: typedJsonSchema },
+      };
+      const typedZero: AiToolDefinition<{ id: string }, string> = env.ai.tool({
+        description: "pre-annotated AiJsonSchema",
+        input: typedJsonSchema,
+        execute: (x: { id: string }) => x.id.toUpperCase(),
+      });
+      const typedOne: AiToolDefinition<{ id: string }, unknown> = env.ai.tool<{ id: string }>({
+        description: "pre-annotated AiJsonSchema with 1-arg generic",
+        input: typedJsonSchema,
+        execute: (x) => x.id.toUpperCase(),
+      });
+      const typedTwo: AiToolDefinition<{ id: string }, string> = env.ai.tool<
+        { id: string },
+        string
+      >({
+        description: "pre-annotated AiJsonSchema with 2-arg generic",
+        input: typedJsonSchema,
+        execute: (x) => x.id.toUpperCase(),
+      });
+      const fnSchemaZero: AiToolDefinition<{ id: string }, string> = env.ai.tool({
+        description: "function returning AiJsonSchema",
+        input: getSharedSchema(),
+        execute: (x: { id: string }) => x.id.toUpperCase(),
+      });
+      const fnSchemaOne: AiToolDefinition<{ id: string }, unknown> = env.ai.tool<{ id: string }>({
+        description: "function returning AiJsonSchema with 1-arg generic",
+        input: getSharedSchema(),
+        execute: (x) => x.id.toUpperCase(),
+      });
+      const fnSchemaTwo: AiToolDefinition<{ id: string }, string> = env.ai.tool<
+        { id: string },
+        string
+      >({
+        description: "function returning AiJsonSchema with 2-arg generic",
+        input: getSharedSchema(),
+        execute: (x) => x.id.toUpperCase(),
+      });
+      const refZero: AiToolDefinition<{ id: string }, string> = env.ai.tool({
+        description: "local $ref root schema",
+        input: localRefSchema,
+        execute: (x: { id: string }) => x.id.toUpperCase(),
+      });
+      const refOne: AiToolDefinition<{ id: string }, unknown> = env.ai.tool<{ id: string }>({
+        description: "local $ref root schema with 1-arg generic",
+        input: localRefSchema,
+        execute: (x) => x.id.toUpperCase(),
+      });
+      const refTwo: AiToolDefinition<{ id: string }, string> = env.ai.tool<{ id: string }, string>({
+        description: "local $ref root schema with 2-arg generic",
+        input: localRefSchema,
+        execute: (x) => x.id.toUpperCase(),
+      });
+      const constSchemaTool: AiToolDefinition<{ id: string }, string> = env.ai.tool({
+        description: "as const JSON Schema",
+        input: {
+          type: "object",
+          properties: { id: { type: "string" } },
+          required: ["id"],
+          additionalProperties: false,
+        } as const,
+        execute: (x: { id: string }) => x.id.toUpperCase(),
+      });
+      void [
+        rawOne,
+        rawTwo,
+        typedZero,
+        typedOne,
+        typedTwo,
+        fnSchemaZero,
+        fnSchemaOne,
+        fnSchemaTwo,
+        refZero,
+        refOne,
+        refTwo,
+        constSchemaTool,
+      ];
+      const wrongExec = (x: { k: number }) => x.k.toFixed();
+      // @ts-expect-error direct schema shape must NOT fall through to AiJsonSchema overload when execute contradicts it
+      void env.ai.tool({ description: "contradictory shape execute-first", execute: (x: { k: number }) => x.k.toFixed(), input: { k: env.ai.schema.string() } });
+      // @ts-expect-error direct schema shape must NOT fall through to AiJsonSchema overload (input-first)
+      void env.ai.tool({ description: "contradictory shape input-first", input: { k: env.ai.schema.string() }, execute: wrongExec });
+      // @ts-expect-error direct s.object must NOT fall through to AiJsonSchema overload
+      void env.ai.tool({ description: "contradictory s.object", input: env.ai.schema.object({ k: env.ai.schema.string() }), execute: (x: { k: number }) => x.k.toFixed() });
+      // @ts-expect-error explicit generic with contradictory direct schema shape must also fail
+      void env.ai.tool<{ k: number }>({ description: "contradictory explicit generic", input: { k: env.ai.schema.string() }, execute: (x) => x.k.toFixed() });
+      // @ts-expect-error wrong output generic with AiJsonSchema must fail
+      void env.ai.tool<{ id: string }, number>({ description: "wrong output generic", input: typedJsonSchema, execute: (x) => x.id.toUpperCase() });
+      const aiText: string = aiRes.text;
+      void aiText;
+      await env.ai.run({ prompt: "x", slackTools: true });
     }
     // @ts-expect-error event metadata is read-only
     ctx.accountId = "other";
@@ -30,5 +277,15 @@ export default {
     void event.accountId;
     // @ts-expect-error there is no local message store
     void env.slack.queryCachedMessages;
+    // @ts-expect-error generateObject is not part of AiBinding
+    void env.ai.generateObject;
+  },
+  async scheduled(_controller, _env, ctx) {
+    const accountId: string | null = ctx.accountId;
+    const selfUserId: string | null = ctx.selfUserId;
+    void accountId;
+    void selfUserId;
+    // @ts-expect-error scheduled context metadata is read-only
+    ctx.selfUserId = "U1";
   },
 } satisfies SlackWorker<{ type: "private_rtm"; private_id: string }>;

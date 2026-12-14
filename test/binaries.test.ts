@@ -110,6 +110,30 @@ async function harness(handler?: Parameters<typeof localSlack>[0]) {
   };
 }
 
+test("ChatGPT login runs without Slack or a browser launcher and handles denied consent", async () => {
+  const h = await harness();
+  const child = h.launch("openai", "login");
+  try {
+    const reader = child.stdout.getReader();
+    const line = new TextDecoder().decode((await reader.read()).value);
+    const start = line.match(/http:\/\/127\.0\.0\.1:\d+\/start\/[\w-]+/)![0];
+    const response = await fetch(start, { redirect: "manual" });
+    const auth = new URL(response.headers.get("location")!);
+    expect(auth.origin).toBe("https://auth.openai.com");
+    const callback = new URL(auth.searchParams.get("redirect_uri")!);
+    callback.searchParams.set("state", auth.searchParams.get("state")!);
+    callback.searchParams.set("error", "access_denied");
+    expect((await fetch(callback)).status).toBe(400);
+    expect(await child.exited).toBe(1);
+    expect(await new Response(child.stderr).text()).toContain("denied");
+    expect(JSON.parse(await h.run("openai", "status", "--json"))).toEqual({ accounts: [] });
+    expect((await h.cli("openai", "models")).err).toContain("swkr openai login");
+  } finally {
+    if (child.exitCode === null) child.kill();
+    await h.close();
+  }
+}, 10000);
+
 test("scaffold skips self messages, keeps text out of logs and explains secret activation", async () => {
   const h = await harness();
   try {
@@ -992,3 +1016,151 @@ test("compiled reload applies batched secrets once and disabled Workers keep tim
     await h.close();
   }
 }, 15000);
+
+test("compiled standalone binary runs AI Worker with bundled skills after deleting sourceDir and checks bundleSha256 & ai-v1 capability", async () => {
+  const h = await harness();
+  const mockLlm = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    async fetch(req) {
+      const body = (await req.json()) as {
+        messages: Array<{ role: string; content: string }>;
+      };
+      const sys = body.messages.find((m) => m.role === "system")?.content ?? "";
+      return Response.json({
+        id: "cmpl-bin",
+        object: "chat.completion",
+        created: Math.floor(Date.now() / 1000),
+        model: "mock",
+        choices: [
+          {
+            index: 0,
+            message: {
+              role: "assistant",
+              content: JSON.stringify({
+                ok: true,
+                hasPinnedRule: sys.includes("BIN-SKILL-RULE"),
+              }),
+            },
+            finish_reason: "stop",
+          },
+        ],
+        usage: { prompt_tokens: 5, completion_tokens: 5, total_tokens: 10 },
+      });
+    },
+  });
+
+  try {
+    mkdirSync(join(h.src, "skills", "bin-skill"), { recursive: true });
+    writeFileSync(
+      join(h.src, "skills", "bin-skill", "SKILL.md"),
+      `---\nname: bin-skill\ndescription: Binary skill test\n---\nBIN-SKILL-RULE\n`,
+    );
+    writeFileSync(
+      join(h.src, "swkr.jsonc"),
+      JSON.stringify({
+        name: "bin-ai",
+        main: "main.ts",
+        ai: {
+          model: "local/mock",
+          skills: ["./skills"],
+          providers: {
+            local: {
+              provider: "openai-compatible",
+              baseUrl: `http://127.0.0.1:${mockLlm.port}/v1`,
+              supportsStructuredOutputs: true,
+            },
+          },
+        },
+      }),
+    );
+    writeFileSync(
+      h.entry,
+      `export default {
+        async slack(ev, env, ctx) {
+          const out = await env.ai.run({
+            prompt: ev.text ?? "hi",
+            skills: { pin: ["bin-skill"] },
+            signal: ctx.signal,
+          });
+          await env.kv.set("ai_out", JSON.parse(out.text));
+        },
+      };`,
+    );
+
+    await h.start();
+    const health = await h.ipc.health();
+    expect(health?.capabilities).toContain("ai-v1");
+
+    await h.run("install", h.src);
+    // Delete source directory completely — installed binary Worker must stay independent!
+    rmSync(h.src, { recursive: true, force: true });
+    expect(existsSync(h.src)).toBe(false);
+
+    h.mock.send({ type: "message", channel: "C", user: "Alice", ts: "1", text: "run ai" });
+    await until(() => h.repo.kv.get("bin-ai", "ai_out") !== null, 8_000);
+    expect(h.repo.kv.get("bin-ai", "ai_out")).toEqual({ ok: true, hasPinnedRule: true });
+
+    // Tamper with installed main.js to simulate main/meta mismatch -> reload must fail and preserve running Worker!
+    const installedMain = join(h.home, "workers", "bin-ai", "main.js");
+    writeFileSync(installedMain, "export default { slack() {} };");
+    const reloadFailed = await h.cli("reload", "bin-ai");
+    expect(reloadFailed.code).not.toBe(0);
+    expect(reloadFailed.err).toContain("digest mismatch");
+
+    await h.stop();
+
+    // Verify older daemon missing ai-v1 capability rejects AI Worker install before mutating disk!
+    const fakeSock = join(h.home, "run", "swkr.sock");
+    mkdirSync(join(h.home, "run"), { recursive: true });
+    const oldDaemon = Bun.serve({
+      unix: fakeSock,
+      fetch(req) {
+        const path = new URL(req.url).pathname;
+        if (path === "/health") {
+          return Response.json({
+            ok: true,
+            pid: process.pid,
+            state: "ready",
+            protocolVersion: 1,
+            version: health!.version,
+            buildId: health!.buildId,
+          });
+        }
+        return Response.json({
+          homeDir: h.home,
+          dbPath: join(h.home, "data", "swkr.db"),
+          workersDir: join(h.home, "workers"),
+          accounts: [],
+          workers: [],
+          state: "ready",
+          pid: process.pid,
+          startedAt: Date.now(),
+          uptimeMs: 1,
+          protocolVersion: 1,
+          version: health!.version,
+          buildId: health!.buildId,
+        });
+      },
+    });
+    try {
+      const freshSrc = join(h.home, "fresh-ai");
+      mkdirSync(freshSrc, { recursive: true });
+      writeFileSync(
+        join(freshSrc, "swkr.jsonc"),
+        JSON.stringify({ name: "needs-ai-cap", main: "main.ts", ai: { model: "openai/gpt-4.1" } }),
+      );
+      writeFileSync(join(freshSrc, "main.ts"), "export default { slack() {} };");
+      const rejected = await h.cli("install", freshSrc);
+      expect(rejected.code).toBe(1);
+      expect(rejected.err).toContain("ai-v1");
+      expect(rejected.err).toContain("swkr restart");
+      expect(existsSync(join(h.home, "workers", "needs-ai-cap"))).toBe(false);
+    } finally {
+      await oldDaemon.stop(true);
+    }
+  } finally {
+    await mockLlm.stop(true);
+    await h.close();
+  }
+}, 25000);

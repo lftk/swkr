@@ -83,7 +83,7 @@ For scheduled work, add `"triggers": { "crons": ["0 8 * * 1-5", "@daily"] }` and
 
 `ev` retains the native Slack payload. Check `ev.message` and `ev.previous_message` for edits, and `ev.user` or `ev.users` for presence changes. The SDK includes `@slack/types` events and RTM `presence_change`. To type an additional event, use `SlackWorker<{ type: "user_typing"; channel: string; user: string }>`.
 
-`ctx.accountId` and `ctx.selfUserId` identify the event account and user. The user ID can be null. Slack, timer and cron handlers receive an abort `signal` and `waitUntil(promise)` for background work. Use a timer for work that must survive restarts.
+`ctx.accountId` and `ctx.selfUserId` identify the resolved account and user (always set for Slack events; resolved from `defaultAccount` or the sole account for timer and cron handlers, or `null` when ambiguous). Slack, timer and cron handlers receive an abort `signal` and `waitUntil(promise)` for background work. Use a timer for work that must survive restarts.
 
 ### Bindings
 
@@ -92,6 +92,31 @@ For scheduled work, add `"triggers": { "crons": ["0 8 * * 1-5", "@daily"] }` and
 - **KV** — Store JSON with `env.kv.set(key, value, { ttlMs: 60000 })`. Omit `ttlMs` for no expiry. Use `get<T>(key)`, `delete(key)` and `list(prefix)` within the Worker’s namespace. Include `ctx.accountId` in keys to separate accounts.
 - **Timers** — `env.timers.set("remind", { delayMs: 60000, payload: { channel } })` creates or replaces a timer. Use `fireAt` for an absolute Unix millisecond deadline. Manage pending timers with `cancel(key)` and `list(prefix)`.
 - **Settings and logs** — `env.workerName` identifies the Worker. Secrets override project variables in `env.vars`. Use `env.log.info`, `warn`, `error` or `console.log`. Keep credentials and sensitive messages out of logs.
+- **AI** — Run multi-step agents via `env.ai.run(...)` and define typed custom tools with `env.ai.tool({ description, input, execute })` (backed by Vercel AI SDK, `@ai-sdk/mcp`, Zod, Ajv, and `@4meta5/skill-loader`). Configure defaults under `ai` in `~/.swkr/config.json` or `swkr.jsonc` (`anthropic`, `chatgpt`, `openai`, `google`, `openai-compatible`, named provider profiles, `skills`, and `mcpServers`). `slackTools`, `mcpServers`, and `skills` default to `false` per call and can be enabled as needed (for example `slackTools: true`, `skills: { pin: ["my-skill"] }`, or `mcpServers: ["docs"]`). Project-local skills are snapshotted into `meta.json` at `swkr install` time. Custom tools and MCP write tools are serialized with Host side-effect guards.
+
+### Sign in with ChatGPT
+
+Use [Sign in with ChatGPT](https://developers.openai.com/siwc/token-sharing-open-source) to authorize eligible requests against your ChatGPT plan. Run these commands on the computer running swkr. The first command opens your browser and waits up to five minutes for a local callback.
+
+```sh
+swkr openai login
+swkr openai status
+swkr openai models
+```
+
+Copy a model identifier from the first column of `swkr openai models` into your Worker's `swkr.jsonc`. For example, if your account lists `chatgpt/gpt-6.1-sol`, set the following field.
+
+```jsonc
+{
+  "ai": { "model": "chatgpt/gpt-6.1-sol" }
+}
+```
+
+Restart an older daemon with the updated binary and reinstall the Worker after changing its project configuration. Existing `env.ai.run()` calls use this model unless they specify their own. swkr omits `maxOutputTokens` and `temperature` because the [plan API](https://developers.openai.com/siwc/token-sharing-open-source/preview-limitations) currently rejects them. Plan errors never fall back to a paid API key. The `openai/<model>` provider continues to use an API key.
+
+The default account alias is `default`. To add another, use `swkr openai login --account work` and `swkr openai models --account work`. Select it with `"ai": { "model": { "model": "chatgpt/<slug>", "chatgptAccount": "work" } }`. Aliases are independent of Slack accounts. Check local registrations with `swkr openai status --json` or sign out with `swkr openai logout [--account work]`.
+
+Only use trusted Workers. Any Worker in the same swkr home can use a saved session. Prompts and tool results, including Slack messages, go to OpenAI when you select a ChatGPT model.
 
 ## Connect and install a Worker
 
@@ -151,8 +176,9 @@ Secret changes take effect at startup or reload. After a batch of changes, run `
 
 - [Echo](https://github.com/lftk/swkr/blob/main/examples/echo/main.ts) replies to plain messages in one channel. Set both `ACCOUNT` and `CHANNEL` in the example’s `swkr.jsonc` to enable replies.
 - [Lyrics status](https://github.com/lftk/swkr/blob/main/examples/lyrics-status/main.ts) rotates original verses in a personal Slack status on a cron schedule.
+- [Unread digest](https://github.com/lftk/swkr/blob/main/examples/unread-digest/main.ts) runs an `env.ai.run()` agent on a cron schedule with `slackTools: true` and a custom `send_self_dm` tool to summarize unread Slack messages into your Self-DM (`MARK_AS_READ` defaults to `"false"`; set `"true"` to mark summarized conversations as read. Workers using only global `ai` config should include `"ai": {}` in `swkr.jsonc` for daemon capability preflight checks.)
 
-Each example has its own TypeScript project so its global Worker types stay local. Run `bun run typecheck` from the repository root to check the packages and both examples. If you copy an example outside the repository, run `bun add -d @slack/types @slack/web-api` in the copied directory for editor support.
+Each example has its own TypeScript project so its global Worker types stay local. Run `bun run typecheck` from the repository root to check the packages and all examples. If you copy an example outside the repository, run `bun add -d @slack/types @slack/web-api` in the copied directory for editor support.
 
 See [Architecture](https://github.com/lftk/swkr/blob/main/docs/architecture.md) for event delivery, retries, Worker isolation and storage.
 

@@ -1,3 +1,4 @@
+import type { AiResolvedRuntimeConfig } from "../ai/config-merge.ts";
 import type { LiveEvent } from "../slack/event.ts";
 import type {
   KvEntry,
@@ -31,6 +32,7 @@ export interface EnvRpcMap {
   "timers.set": { args: [key: string, opts: SetTimerOptions]; result: void };
   "timers.cancel": { args: [key: string]; result: void };
   "timers.list": { args: [prefix?: string]; result: SlackTimerEvent[] };
+  "runtime.markExternalEffect": { args: []; result: void };
 }
 
 export type EnvRpcMethod = keyof EnvRpcMap;
@@ -38,15 +40,27 @@ export type EnvRpcMethod = keyof EnvRpcMap;
 export type HostCallPayload =
   | { type: "init" }
   | ({ type: "dispatch_event" } & LiveEvent)
-  | { type: "dispatch_timer"; timer: SlackTimerEvent }
-  | { type: "dispatch_cron"; expression: string; scheduledTime: number }
-  | { type: "shutdown"; reason?: WorkerShutdownReason };
+  | {
+      type: "dispatch_timer";
+      timer: SlackTimerEvent;
+      accountId: string | null;
+      selfUserId: string | null;
+    }
+  | {
+      type: "dispatch_cron";
+      expression: string;
+      scheduledTime: number;
+      accountId: string | null;
+      selfUserId: string | null;
+    }
+  | { type: "shutdown"; reason?: WorkerShutdownReason; timeoutMs?: number };
 
 type HostCallMessage = HostCallPayload & { callId: string };
 
 export type HostToWorkerMessage =
   | { type: "load"; entryPath: string; config?: SlackWorkerConfig; fallbackName?: string }
   | { type: "set_vars"; vars: Record<string, string> }
+  | { type: "set_ai_config"; config: AiResolvedRuntimeConfig; defaultAccount?: string }
   | {
       type: "env_result";
       rpcId: string;
@@ -56,6 +70,11 @@ export type HostToWorkerMessage =
       errorCode?: string;
       retryAfterSec?: number;
     }
+  | { type: "mcp_stdio_ack"; reqId: string; ok: true }
+  | { type: "mcp_stdio_ack"; reqId: string; ok: false; error: string }
+  | { type: "mcp_stdio_message"; connectionId: string; line: string }
+  | { type: "mcp_stdio_error"; connectionId: string; error: string }
+  | { type: "mcp_stdio_closed"; connectionId: string; reason?: string }
   | { type: "cancel"; callId: string }
   | { type: "abort_active" }
   | HostCallMessage;
@@ -73,4 +92,17 @@ export type WorkerToHostMessage =
     }
   | { type: "background"; callId: string; delta: 1 | -1 }
   | { type: "env_call"; callId: string; rpcId: string; method: EnvRpcMethod; args: unknown[] }
+  | { type: "cancel_rpc"; rpcId: string }
+  | {
+      type: "mcp_stdio_open";
+      reqId: string;
+      connectionId: string;
+      serverName: string;
+      command: string;
+      args: string[];
+      env?: Record<string, string>;
+      cwd?: string;
+    }
+  | { type: "mcp_stdio_send"; reqId: string; connectionId: string; line: string }
+  | { type: "mcp_stdio_close"; reqId: string; connectionId: string }
   | { type: "log"; callId?: string; level: WorkerLogLevel; message: string; data?: unknown };

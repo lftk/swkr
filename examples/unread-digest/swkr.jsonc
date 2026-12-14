@@ -1,0 +1,23 @@
+{
+  "name": "unread-digest",
+  "main": "main.ts",
+  // Set `defaultAccount` if you have more than one Slack account configured.
+  // "defaultAccount": "work",
+  "timeoutMs": 180000,
+  "triggers": {
+    "crons": ["0 9,14,18 * * 1-5"]
+  },
+  "vars": {
+    // Max unread conversations to inspect per run (empty = no limit).
+    "MAX_CHANNELS": "10",
+    // Set to "true" to mark summarized conversations as read after posting to Self-DM.
+    "MARK_AS_READ": "false"
+  },
+  "ai": {
+    // Run `swkr openai models` for ChatGPT plan slugs, or use `anthropic/...`, `openai/...`, `google/...`.
+    "model": "chatgpt/gpt-6.2-sol",
+    "maxSteps": 20,
+    // Leave 30 seconds of the Worker deadline for Slack setup and cleanup.
+    "timeoutMs": 150000
+  }
+}

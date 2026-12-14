@@ -1,6 +1,6 @@
 import type { LiveEvent } from "./slack/event.ts";
 import type { Database } from "bun:sqlite";
-import type { SwkrConfig } from "./config.ts";
+import { loadGlobalAiConfig, type SwkrConfig } from "./config.ts";
 import { CronScheduler } from "./runtime/cron.ts";
 import { EventDispatcher } from "./runtime/dispatcher.ts";
 import { TimerScheduler } from "./runtime/timers.ts";
@@ -81,6 +81,11 @@ export class SlackWorkersContainer {
         hub: this.hub,
         repo: this.repo,
         timers: this.timers,
+        homeDir: opts.config.homeDir,
+        getAiConfig: () =>
+          opts.config.aiOverridden
+            ? { ai: opts.config.ai }
+            : loadGlobalAiConfig(opts.config.homeDir),
       },
       this.dispatcher,
       this.cron,

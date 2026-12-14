@@ -10,6 +10,7 @@ export interface DaemonHealthResponse extends DaemonVersion {
   pid: number;
   startedAt: number;
   uptimeMs: number;
+  capabilities?: string[];
 }
 
 export interface DaemonStatusResponse extends RuntimeStatusSnapshot, DaemonVersion {

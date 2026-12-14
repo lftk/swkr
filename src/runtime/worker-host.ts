@@ -1,7 +1,12 @@
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { basename, join, resolve } from "node:path";
+import { extractInheritedModelOrigin, mergeAiConfigs } from "../ai/config-merge.ts";
+import { HostStdioMcpManager } from "../ai/mcp-stdio-host.ts";
 import type { PresenceWatches } from "../slack/presence.ts";
 import type { LiveEvent } from "../slack/event.ts";
-import { basename, resolve } from "node:path";
 import type {
+  AiWorkerConfig,
   KvSetOptions,
   SetTimerOptions,
   SlackTimerEvent,
@@ -32,6 +37,8 @@ export interface WorkerRuntimeDeps {
   hub: SlackHubSurface;
   repo: SlackWorkersRepository;
   timers: TimerScheduler;
+  homeDir?: string;
+  getAiConfig?: () => { ai?: AiWorkerConfig; error?: string };
   getExtraSecrets?: (
     workerName: string,
   ) => Promise<Record<string, string>> | Record<string, string>;
@@ -53,6 +60,7 @@ interface PendingCall {
   background: number;
   finished: boolean;
   sent: number;
+  externalEffectStarted: boolean;
   timeoutMs: number;
   deadlineAt: number;
   resolve: () => void;
@@ -70,6 +78,9 @@ export class BunWorkerHost implements WorkerInstance {
   private readonly thread: Worker;
   private readonly activationId = crypto.randomUUID();
   private readonly watches: PresenceWatches = new Map();
+  private readonly stdioMcp: HostStdioMcpManager;
+  private readonly pendingStdioOpens = new Map<string, string>();
+  private readonly activeRpcAborts = new Map<string, AbortController>();
   private callSeq = 1;
   private readonly pendingCalls = new Map<string, PendingCall>();
   private closed = false;
@@ -77,10 +88,46 @@ export class BunWorkerHost implements WorkerInstance {
   private constructor(
     entryPath: string,
     projectDir: string,
+    defaultStdioCwd: string,
+    isInstalled: boolean,
     private readonly deps: WorkerRuntimeDeps,
   ) {
     this.entryPath = entryPath;
     this.projectDir = projectDir;
+    this.stdioMcp = new HostStdioMcpManager(defaultStdioCwd, isInstalled, {
+      onOpened: (connectionId) => {
+        const reqId = this.pendingStdioOpens.get(connectionId);
+        if (reqId) {
+          this.pendingStdioOpens.delete(connectionId);
+          this.safePostToThread({ type: "mcp_stdio_ack", reqId, ok: true });
+        }
+      },
+      onMessage: (connectionId, line) => {
+        this.safePostToThread({ type: "mcp_stdio_message", connectionId, line });
+      },
+      onError: (connectionId, error) => {
+        const reqId = this.pendingStdioOpens.get(connectionId);
+        if (reqId) {
+          this.pendingStdioOpens.delete(connectionId);
+          this.safePostToThread({ type: "mcp_stdio_ack", reqId, ok: false, error });
+          return;
+        }
+        this.safePostToThread({ type: "mcp_stdio_error", connectionId, error });
+      },
+      onClosed: (connectionId, reason) => {
+        const reqId = this.pendingStdioOpens.get(connectionId);
+        if (reqId) {
+          this.pendingStdioOpens.delete(connectionId);
+          this.safePostToThread({
+            type: "mcp_stdio_ack",
+            reqId,
+            ok: false,
+            error: reason ?? "stdio MCP closed during startup",
+          });
+        }
+        this.safePostToThread({ type: "mcp_stdio_closed", connectionId, reason });
+      },
+    });
     this.thread = new Worker(resolveWorkerEntryUrl());
   }
 
@@ -93,32 +140,118 @@ export class BunWorkerHost implements WorkerInstance {
   ): Promise<BunWorkerHost> {
     const absEntry = resolve(entryPath);
     const { config, projectDir } = project;
-    if (project.kind === "source") deps.onSourceConfig?.(projectDir, config);
-    const fallbackName = sanitizeWorkerName(
-      suggestWorkerName(absEntry, projectDir, config !== undefined),
-    );
-    const host = new BunWorkerHost(absEntry, projectDir, deps);
-    try {
-      await host.load(loadTimeoutMs, config, fallbackName);
-      beforeInit?.(host.manifest, host.activationId);
-
-      const extraSecrets = deps.getExtraSecrets
-        ? await deps.getExtraSecrets(host.manifest.name)
-        : {};
-      const mergedVars: Record<string, string> = {
-        ...(config?.vars ?? {}),
-        ...extraSecrets,
-        ...deps.repo.secrets.getMap(host.manifest.name),
-      };
-      host.postToThread({ type: "set_vars", vars: mergedVars });
-
-      if (host.manifest.hasInit && !deps.repo.isPaused(host.manifest.name)) {
-        await host.invokeCall({ type: "init" }, loadTimeoutMs);
+    const homeDir = resolve(deps.homeDir ?? process.env.SWKR_HOME ?? resolve(homedir(), ".swkr"));
+    let loadEntryPath = absEntry;
+    let verifiedTempFile: string | null = null;
+    const cleanupVerifiedTemp = () => {
+      if (verifiedTempFile) {
+        try {
+          rmSync(verifiedTempFile, { force: true });
+        } catch {
+          // ignore cleanup failure
+        }
+        verifiedTempFile = null;
       }
-      return host;
-    } catch (err) {
-      host.close();
-      throw err;
+    };
+
+    if (project.kind === "installed" && project.bundleSha256) {
+      // Read bytes ONCE, verify sha256, and import from an immutable private staging copy under
+      // `$SWKR_HOME/run/loads/` (OUTSIDE `workers/<name>/`) so:
+      // 1) a concurrent rename cannot swap main.js between digest verification and import(), and
+      // 2) `workers/<name>/` strictly preserves the two-file contract (main.js + meta.json)
+      //    so concurrent install/uninstall or crash residuals never block management commands.
+      const bytes = readFileSync(absEntry);
+      const actualSha = new Bun.CryptoHasher("sha256").update(bytes).digest("hex");
+      if (actualSha !== project.bundleSha256) {
+        throw new Error(
+          `Installed Worker bundle "${absEntry}" digest mismatch (expected ${project.bundleSha256}, got ${actualSha}). Reinstall the Worker.`,
+        );
+      }
+      const tempName = `.swkr-load-${crypto.randomUUID()}.mjs`;
+      const loadStagingDir = join(homeDir, "run", "loads");
+      try {
+        mkdirSync(loadStagingDir, { recursive: true, mode: 0o700 });
+        const stagedPath = join(loadStagingDir, tempName);
+        writeFileSync(stagedPath, bytes, { flag: "wx", mode: 0o600 });
+        verifiedTempFile = stagedPath;
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException)?.code;
+        if (code === "EACCES" || code === "EROFS") {
+          const fallbackPath = join(tmpdir(), tempName);
+          writeFileSync(fallbackPath, bytes, { flag: "wx", mode: 0o600 });
+          verifiedTempFile = fallbackPath;
+        } else {
+          throw err;
+        }
+      }
+      loadEntryPath = verifiedTempFile;
+    }
+
+    let host: BunWorkerHost;
+    try {
+      if (project.kind === "source") deps.onSourceConfig?.(projectDir, config);
+      const fallbackName = sanitizeWorkerName(
+        suggestWorkerName(absEntry, projectDir, config !== undefined),
+      );
+      const defaultStdioCwd = project.kind === "source" ? projectDir : homeDir;
+      host = new BunWorkerHost(
+        absEntry,
+        projectDir,
+        defaultStdioCwd,
+        project.kind === "installed",
+        deps,
+      );
+      try {
+        try {
+          await host.load(loadTimeoutMs, loadEntryPath, config, fallbackName);
+        } finally {
+          cleanupVerifiedTemp();
+        }
+        beforeInit?.(host.manifest, host.activationId);
+
+        const extraSecrets = deps.getExtraSecrets
+          ? await deps.getExtraSecrets(host.manifest.name)
+          : {};
+        const mergedVars: Record<string, string> = {
+          ...(config?.vars ?? {}),
+          ...extraSecrets,
+          ...deps.repo.secrets.getMap(host.manifest.name),
+        };
+        host.postToThread({ type: "set_vars", vars: mergedVars });
+
+        const globalAi = deps.getAiConfig?.() ?? {};
+        const mergedAi = mergeAiConfigs(globalAi.ai, config?.ai);
+        const inheritedModelOrigin = extractInheritedModelOrigin(globalAi.ai, config?.ai);
+        host.postToThread({
+          type: "set_ai_config",
+          defaultAccount: host.manifest.defaultAccount,
+          config: {
+            config: mergedAi,
+            ...(inheritedModelOrigin ? { inheritedModelOrigin } : {}),
+            // Always pass explicit source-separated arrays so SkillManager never falls back
+            // to merged `config.skills` and misinterprets global relative paths as project paths.
+            globalSkills: globalAi.ai?.skills ?? [],
+            projectSkills: config?.ai?.skills ?? [],
+            homeDir,
+            isInstalled: project.kind === "installed",
+            ...(project.kind === "source" ? { sourceDir: projectDir } : {}),
+            ...(project.kind === "installed" && project.bundledSkills
+              ? { bundledSkills: project.bundledSkills }
+              : {}),
+            ...(globalAi.error ? { globalConfigError: globalAi.error } : {}),
+          },
+        });
+
+        if (host.manifest.hasInit && !deps.repo.isPaused(host.manifest.name)) {
+          await host.invokeCall({ type: "init" }, loadTimeoutMs);
+        }
+        return host;
+      } catch (err) {
+        await host.closeAndWait();
+        throw err;
+      }
+    } finally {
+      cleanupVerifiedTemp();
     }
   }
 
@@ -126,8 +259,18 @@ export class BunWorkerHost implements WorkerInstance {
     this.thread.postMessage(message);
   }
 
+  private safePostToThread(message: HostToWorkerMessage): void {
+    if (this.closed) return;
+    try {
+      this.thread.postMessage(message);
+    } catch {
+      // Thread may already be terminating.
+    }
+  }
+
   private load(
     timeoutMs: number,
+    loadEntryPath: string,
     config?: SlackWorkerConfig,
     fallbackName?: string,
   ): Promise<void> {
@@ -138,8 +281,7 @@ export class BunWorkerHost implements WorkerInstance {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
-        this.closed = true;
-        this.thread.terminate();
+        this.close();
         rejectLoad(err);
       };
 
@@ -176,8 +318,7 @@ export class BunWorkerHost implements WorkerInstance {
               this.manifest = msg.manifest;
               resolveLoad();
             } else {
-              this.closed = true;
-              this.thread.terminate();
+              this.close();
               rejectLoad(new Error(`Failed to load Worker ${this.entryPath}: ${msg.error}`));
             }
             return;
@@ -221,10 +362,62 @@ export class BunWorkerHost implements WorkerInstance {
             void this.handleEnvCall(msg.callId, msg.rpcId, msg.method, msg.args);
             return;
           }
+
+          case "cancel_rpc": {
+            this.activeRpcAborts.get(msg.rpcId)?.abort("rpc_cancelled");
+            return;
+          }
+
+          case "mcp_stdio_open": {
+            this.pendingStdioOpens.set(msg.connectionId, msg.reqId);
+            this.stdioMcp.open({
+              connectionId: msg.connectionId,
+              serverName: msg.serverName,
+              command: msg.command,
+              args: msg.args,
+              env: msg.env,
+              cwd: msg.cwd,
+            });
+            return;
+          }
+
+          case "mcp_stdio_send": {
+            void this.stdioMcp
+              .send(msg.connectionId, msg.line)
+              .then(() => {
+                this.safePostToThread({ type: "mcp_stdio_ack", reqId: msg.reqId, ok: true });
+              })
+              .catch((err) => {
+                this.safePostToThread({
+                  type: "mcp_stdio_ack",
+                  reqId: msg.reqId,
+                  ok: false,
+                  error: err instanceof Error ? err.message : String(err),
+                });
+              });
+            return;
+          }
+
+          case "mcp_stdio_close": {
+            void this.stdioMcp
+              .closeConnection(msg.connectionId)
+              .then(() => {
+                this.safePostToThread({ type: "mcp_stdio_ack", reqId: msg.reqId, ok: true });
+              })
+              .catch((err) => {
+                this.safePostToThread({
+                  type: "mcp_stdio_ack",
+                  reqId: msg.reqId,
+                  ok: false,
+                  error: err instanceof Error ? err.message : String(err),
+                });
+              });
+            return;
+          }
         }
       };
 
-      this.postToThread({ type: "load", entryPath: this.entryPath, config, fallbackName });
+      this.postToThread({ type: "load", entryPath: loadEntryPath, config, fallbackName });
     });
   }
 
@@ -253,10 +446,12 @@ export class BunWorkerHost implements WorkerInstance {
     method: EnvRpcMethod,
     args: unknown[],
   ): Promise<void> {
+    const rpcAbort = new AbortController();
+    this.activeRpcAborts.set(rpcId, rpcAbort);
     try {
       const call = this.pendingCalls.get(callId);
       if (!call || this.closed) throw new BlockedExecutionError("Expired Worker call");
-      const result = await this.executeEnvMethod(call, method, args);
+      const result = await this.executeEnvMethod(call, rpcAbort.signal, method, args);
       if (!this.closed) {
         this.postToThread({ type: "env_result", rpcId, ok: true, result });
       }
@@ -275,11 +470,14 @@ export class BunWorkerHost implements WorkerInstance {
           retryAfterSec: isSlackRateLimitError(err) ? err.retryAfterSec : undefined,
         });
       }
+    } finally {
+      this.activeRpcAborts.delete(rpcId);
     }
   }
 
   private async executeEnvMethod(
     call: PendingCall,
+    rpcSignal: AbortSignal,
     method: EnvRpcMethod,
     args: unknown[],
   ): Promise<unknown> {
@@ -305,7 +503,7 @@ export class BunWorkerHost implements WorkerInstance {
           this.manifest.defaultAccount,
           classifySlackMethod(apiMethod) === "write",
         );
-        const signal = call.controller.signal;
+        const signal = AbortSignal.any([call.controller.signal, rpcSignal]);
         const maxRateLimitWaitMs = Math.max(
           0,
           call.deadlineAt - Date.now() - Math.min(5_000, Math.floor(call.timeoutMs / 4)),
@@ -370,8 +568,36 @@ export class BunWorkerHost implements WorkerInstance {
           this.activationId,
         );
 
+      case "runtime.markExternalEffect": {
+        if (call.controller.signal.aborted || this.closed) {
+          throw new BlockedExecutionError("Expired or aborted Worker call");
+        }
+        call.externalEffectStarted = true;
+        return undefined;
+      }
+
       default:
         throw new Error(`Unknown env RPC method: ${String(method)}`);
+    }
+  }
+
+  private async resolveExecutionAccountContext(): Promise<{
+    accountId: string | null;
+    selfUserId: string | null;
+  }> {
+    try {
+      const accounts = await this.deps.hub.listAccounts();
+      const preferred = this.manifest.defaultAccount;
+      const selected = preferred
+        ? accounts.find((a) => a.accountId === preferred)
+        : accounts.length === 1
+          ? accounts[0]
+          : undefined;
+      return selected
+        ? { accountId: selected.accountId, selfUserId: selected.selfUserId }
+        : { accountId: null, selfUserId: null };
+    } catch {
+      return { accountId: null, selfUserId: null };
     }
   }
 
@@ -379,8 +605,9 @@ export class BunWorkerHost implements WorkerInstance {
     return this.invokeCall({ type: "dispatch_event", ...input }, timeoutMs);
   }
 
-  dispatchTimer(timer: SlackTimerEvent, timeoutMs = this.manifest.timeoutMs): Promise<void> {
-    return this.invokeCall({ type: "dispatch_timer", timer }, timeoutMs);
+  async dispatchTimer(timer: SlackTimerEvent, timeoutMs = this.manifest.timeoutMs): Promise<void> {
+    const accountCtx = await this.resolveExecutionAccountContext();
+    return this.invokeCall({ type: "dispatch_timer", timer, ...accountCtx }, timeoutMs);
   }
 
   async dispatchCron(
@@ -391,8 +618,14 @@ export class BunWorkerHost implements WorkerInstance {
     const minute = scheduledMinute ?? Math.floor(Date.now() / 60_000);
     const startMs = Date.now();
     try {
+      const accountCtx = await this.resolveExecutionAccountContext();
       await this.invokeCall(
-        { type: "dispatch_cron", expression, scheduledTime: minute * 60_000 },
+        {
+          type: "dispatch_cron",
+          expression,
+          scheduledTime: minute * 60_000,
+          ...accountCtx,
+        },
         timeoutMs,
       );
     } catch (err) {
@@ -430,16 +663,20 @@ export class BunWorkerHost implements WorkerInstance {
     timeoutMs = DEFAULT_SHUTDOWN_TIMEOUT_MS,
     reason: WorkerShutdownReason = "shutdown",
   ): Promise<void> {
-    if (this.closed) return;
+    this.stdioMcp.rejectNewOpens();
+    if (this.closed) {
+      await this.stdioMcp.closeAll(1_500);
+      return;
+    }
     const release = this.deps.hub.presence.replace(this.watches).catch((error) => {
       console.error(`[worker:${this.manifest.name}] presence cleanup failed:`, error);
     });
     try {
-      await this.invokeCall({ type: "shutdown", reason }, timeoutMs);
+      await this.invokeCall({ type: "shutdown", reason, timeoutMs }, timeoutMs);
     } catch {
       // proceed to terminate
     }
-    this.close();
+    await this.closeAndWait(1_500);
     await release;
   }
 
@@ -447,6 +684,8 @@ export class BunWorkerHost implements WorkerInstance {
     const label = this.manifest?.name ?? this.entryPath;
     console.error(`[worker:${label}] thread exited unexpectedly`);
     this.closed = true;
+    this.pendingStdioOpens.clear();
+    void this.stdioMcp.closeAll(1_500);
     for (const pending of this.pendingCalls.values()) {
       clearTimeout(pending.timer);
       pending.controller.abort();
@@ -459,15 +698,23 @@ export class BunWorkerHost implements WorkerInstance {
   }
 
   private close(): void {
-    if (this.closed) return;
-    this.closed = true;
-    for (const pending of this.pendingCalls.values()) {
-      clearTimeout(pending.timer);
-      pending.controller.abort();
-      pending.reject(new Error("Worker shut down"));
+    if (!this.closed) {
+      this.closed = true;
+      this.pendingStdioOpens.clear();
+      for (const pending of this.pendingCalls.values()) {
+        clearTimeout(pending.timer);
+        pending.controller.abort();
+        pending.reject(this.callError(pending, "Worker shut down"));
+      }
+      this.pendingCalls.clear();
+      this.thread.terminate();
     }
-    this.pendingCalls.clear();
-    this.thread.terminate();
+    void this.stdioMcp.closeAll(1_500);
+  }
+
+  private async closeAndWait(stdioBudgetMs = 1_500): Promise<void> {
+    this.close();
+    await this.stdioMcp.closeAll(stdioBudgetMs);
   }
 
   private expire(callId: string): void {
@@ -483,6 +730,9 @@ export class BunWorkerHost implements WorkerInstance {
   ): Error {
     if (call.sent) {
       return new BlockedExecutionError(`Check Slack write outcome. ${message}`);
+    }
+    if (call.externalEffectStarted) {
+      return new BlockedExecutionError(`Check external side effect outcome. ${message}`);
     }
     if (errorCode === "BLOCKED") {
       return new BlockedExecutionError(message);
@@ -516,6 +766,7 @@ export class BunWorkerHost implements WorkerInstance {
         background: 0,
         finished: false,
         sent: 0,
+        externalEffectStarted: false,
         timeoutMs,
         deadlineAt: Date.now() + timeoutMs,
       });
