@@ -74,7 +74,7 @@ A standalone file can run without configuration. By default, `main.ts` and `inde
 | `slack(ev, env, ctx)` | Each live Slack event from any connected account. |
 | `timer(ev, env, ctx)` | A durable one-shot timer reaches its deadline. Read `ev.key`, `ev.fireAt`, `ev.createdAt` and `ev.payload`. |
 | `scheduled(controller, env, ctx)` | A schedule matches. Read the expression from `controller.cron` and the Unix time in milliseconds from `controller.scheduledTime`. |
-| `init(env)` | When a Worker instance loads, including during replacement. |
+| `init(env, ctx)` | When a Worker instance loads, including during replacement. |
 | `shutdown(env, ctx)` | On replacement (`ctx.reason === "reload"`) or shutdown, disable and uninstall (`"shutdown"`). |
 
 For scheduled work, add `"triggers": { "crons": ["0 8 * * 1-5", "@daily"] }` and implement one `scheduled` method. Cron uses the daemon's local time.
@@ -83,7 +83,7 @@ For scheduled work, add `"triggers": { "crons": ["0 8 * * 1-5", "@daily"] }` and
 
 `ev` retains the native Slack payload. Check `ev.message` and `ev.previous_message` for edits, and `ev.user` or `ev.users` for presence changes. The SDK includes `@slack/types` events and RTM `presence_change`. To type an additional event, use `SlackWorker<{ type: "user_typing"; channel: string; user: string }>`.
 
-`ctx.accountId` and `ctx.selfUserId` identify the resolved account and user (always set for Slack events; resolved from `defaultAccount` or the sole account for timer and cron handlers, or `null` when ambiguous). Slack, timer and cron handlers receive an abort `signal` and `waitUntil(promise)` for background work. Use a timer for work that must survive restarts.
+`ctx.accountId` and `ctx.selfUserId` identify the resolved account and user (always set for Slack events; resolved from `defaultAccount` or the sole account for init, timer and cron handlers, or `null` when ambiguous). Slack, init, timer and cron handlers receive an abort `signal` and `waitUntil(promise)` for background work. Use a timer for work that must survive restarts.
 
 ### Bindings
 

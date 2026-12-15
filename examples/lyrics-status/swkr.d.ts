@@ -46,7 +46,7 @@ interface SlackExecutionContext {
   /** Aborted when the handler times out or the Worker is shutting down. */
   readonly signal: AbortSignal;
   /**
-   * Resolved Slack account ID (`defaultAccount` or sole connected account for `timer`/`scheduled`,
+   * Resolved Slack account ID (`defaultAccount` or sole connected account for `init`/`timer`/`scheduled`,
    * always present for `slack` events). `null` when multiple accounts exist with no `defaultAccount`.
    */
   readonly accountId: string | null;
@@ -661,7 +661,7 @@ interface SlackWorker<Extra extends { type: string } = never> {
     env: SlackWorkerEnv,
     ctx: SlackExecutionContext,
   ): Promise<void> | void;
-  init?(env: SlackWorkerEnv): Promise<void> | void;
+  init?(env: SlackWorkerEnv, ctx: SlackExecutionContext): Promise<void> | void;
   shutdown?(env: SlackWorkerEnv, ctx: WorkerShutdownContext): Promise<void> | void;
 }
 

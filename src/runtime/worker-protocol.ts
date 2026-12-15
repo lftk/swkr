@@ -38,7 +38,7 @@ export interface EnvRpcMap {
 export type EnvRpcMethod = keyof EnvRpcMap;
 
 export type HostCallPayload =
-  | { type: "init" }
+  | { type: "init"; accountId: string | null; selfUserId: string | null }
   | ({ type: "dispatch_event" } & LiveEvent)
   | {
       type: "dispatch_timer";

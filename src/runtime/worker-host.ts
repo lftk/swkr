@@ -243,7 +243,8 @@ export class BunWorkerHost implements WorkerInstance {
         });
 
         if (host.manifest.hasInit && !deps.repo.isPaused(host.manifest.name)) {
-          await host.invokeCall({ type: "init" }, loadTimeoutMs);
+          const accountCtx = await host.resolveExecutionAccountContext();
+          await host.invokeCall({ type: "init", ...accountCtx }, loadTimeoutMs);
         }
         return host;
       } catch (err) {

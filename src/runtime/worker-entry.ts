@@ -565,11 +565,11 @@ self.onmessage = async (ev: { data: HostToWorkerMessage }) => {
     }
 
     case "init": {
-      await runCall(msg.callId, async () => {
-        if (loadedWorker?.init && envProxy) {
-          await loadedWorker.init(envProxy);
-        }
-      });
+      await runHandlerCall(
+        msg.callId,
+        { accountId: msg.accountId, selfUserId: msg.selfUserId },
+        (worker, env, ctx) => worker.init?.(env, ctx),
+      );
       return;
     }
 
