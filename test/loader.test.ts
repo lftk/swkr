@@ -10,6 +10,7 @@ import { TimerScheduler } from "../src/runtime/timers.ts";
 import { BunWorkerHost } from "../src/runtime/worker-host.ts";
 import { WorkerLoader } from "../src/runtime/worker-loader.ts";
 import { SlackHub } from "../src/slack/hub.ts";
+import { SlackPersonalClient } from "../src/slack/client.ts";
 import { openDatabase } from "../src/storage/db.ts";
 import { SlackWorkersRepository } from "../src/storage/repository.ts";
 import {
@@ -202,6 +203,43 @@ describe("Worker loading, configuration and hot reload", () => {
       await mock.stop();
       rmSync(root, { recursive: true, force: true });
       rmSync(otherCwd, { recursive: true, force: true });
+    }
+  });
+
+  test("init receives the resolved account context before Slack connects", async () => {
+    const root = makeTempDir();
+    const repo = new SlackWorkersRepository(openDatabase(":memory:"));
+    try {
+      const deps = { repo, hub: new SlackHub(repo), timers: new TimerScheduler(repo) };
+      deps.hub.registerAccount(
+        new SlackPersonalClient({
+          accountId: "work",
+          token: "mock",
+          cookieD: "mock",
+          teamId: "T1",
+          userId: "U1",
+        }),
+      );
+      const entry = join(root, "init-ctx", "main.ts");
+      mkdirSync(join(root, "init-ctx"));
+      writeFileSync(
+        entry,
+        `export default {
+          async init(env, ctx) {
+            await env.kv.set("ctx", { accountId: ctx.accountId, selfUserId: ctx.selfUserId, signal: ctx.signal instanceof AbortSignal });
+          },
+        };`,
+      );
+      const host = await BunWorkerHost.spawn(entry, deps);
+      expect(repo.kv.get("init-ctx", "ctx")).toEqual({
+        accountId: "work",
+        selfUserId: "U1",
+        signal: true,
+      });
+      await host.shutdown();
+    } finally {
+      repo.db.close();
+      rmSync(root, { recursive: true, force: true });
     }
   });
 

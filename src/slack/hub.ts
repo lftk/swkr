@@ -128,7 +128,8 @@ export class SlackHub implements SlackHubSurface {
       return {
         ...status,
         connected: client?.isConnected() ?? false,
-        selfUserId: client?.getSelfUserId() ?? status.selfUserId,
+        // Before the first connection, fall back to the identity verified at import.
+        selfUserId: client?.getSelfUserId() ?? client?.identity?.userId ?? status.selfUserId,
       };
     });
   }
