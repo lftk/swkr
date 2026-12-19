@@ -30,6 +30,7 @@ import type {
   EnvRpcMethod,
   HostCallPayload,
   HostToWorkerMessage,
+  SerializedFetchRequest,
   WorkerToHostMessage,
 } from "./worker-protocol.ts";
 
@@ -45,14 +46,48 @@ export interface WorkerRuntimeDeps {
   onSourceConfig?: (dir: string, config?: SlackWorkerConfig) => void;
 }
 
+export class WorkerFetchTimeoutError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "WorkerFetchTimeoutError";
+  }
+}
+
+export class WorkerClosedError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "WorkerClosedError";
+  }
+}
+
 export interface WorkerInstance {
   readonly entryPath: string;
   readonly manifest: WorkerManifest;
+  readonly isClosed?: boolean;
   dispatchEvent(input: LiveEvent, timeoutMs?: number): Promise<void>;
   dispatchTimer(timer: SlackTimerEvent, timeoutMs?: number): Promise<void>;
   dispatchCron(expression: string, scheduledMinute?: number, timeoutMs?: number): Promise<void>;
+  dispatchFetch(request: Request, timeoutMs?: number, urlOverride?: string): Promise<Response>;
   abortActiveCalls?(): void;
   shutdown(timeoutMs?: number, reason?: WorkerShutdownReason): Promise<void>;
+}
+
+interface PendingFetch {
+  headResolved: boolean;
+  cancelled: boolean;
+  resolveResponse: (res: Response) => void;
+  rejectResponse: (err: Error) => void;
+  streamController: ReadableStreamDefaultController<Uint8Array> | null;
+  resolveResPull: (() => void) | null;
+  streamClosed: boolean;
+  resEndDeferred: boolean;
+  deferredNullBodyResponse: Response | null;
+  beginPostResponseUploadHandoff: (deadlineAt: number, reqBodyActive?: boolean) => boolean;
+  pullRequestChunk: () => void;
+  cancelRequestPump: (errorMessage?: string) => void;
+  cleanupClientAbort: () => void;
+  startMs: number;
+  label: string;
 }
 
 interface PendingCall {
@@ -66,10 +101,12 @@ interface PendingCall {
   resolve: () => void;
   reject: (err: Error) => void;
   timer: ReturnType<typeof setTimeout>;
+  fetch?: PendingFetch;
 }
 
 const DEFAULT_LOAD_TIMEOUT_MS = 15_000;
 const DEFAULT_SHUTDOWN_TIMEOUT_MS = 5_000;
+const MAX_WAITUNTIL_UPLOAD_BUFFER_BYTES = 1024 * 1024;
 
 export class BunWorkerHost implements WorkerInstance {
   public readonly entryPath: string;
@@ -84,6 +121,10 @@ export class BunWorkerHost implements WorkerInstance {
   private callSeq = 1;
   private readonly pendingCalls = new Map<string, PendingCall>();
   private closed = false;
+
+  get isClosed(): boolean {
+    return this.closed;
+  }
 
   private constructor(
     entryPath: string,
@@ -332,11 +373,211 @@ export class BunWorkerHost implements WorkerInstance {
             if (pending.finished && !pending.background) this.expire(msg.callId);
             return;
           }
+          case "fetch_req_pull": {
+            const fetchState = this.pendingCalls.get(msg.callId)?.fetch;
+            if (!fetchState) {
+              this.safePostToThread({ type: "fetch_req_end", callId: msg.callId });
+              return;
+            }
+            fetchState.pullRequestChunk();
+            return;
+          }
+
+          case "fetch_req_cancel": {
+            const fetchState = this.pendingCalls.get(msg.callId)?.fetch;
+            fetchState?.cancelRequestPump();
+            return;
+          }
+
+          case "fetch_res_head": {
+            const pending = this.pendingCalls.get(msg.callId);
+            const fetchState = pending?.fetch;
+            if (!pending || !fetchState || fetchState.headResolved) return;
+
+            let response: Response;
+            try {
+              const headers = new Headers(msg.headers);
+              if (!msg.hasBody) {
+                response = new Response(null, {
+                  status: msg.status,
+                  statusText: msg.statusText,
+                  headers,
+                });
+              } else {
+                const body = new ReadableStream<Uint8Array>(
+                  {
+                    start: (controller) => {
+                      fetchState.streamController = controller;
+                    },
+                    pull: () => {
+                      if (fetchState.streamClosed || fetchState.cancelled) return;
+                      return new Promise<void>((resolve) => {
+                        fetchState.resolveResPull = resolve;
+                        this.safePostToThread({ type: "fetch_res_pull", callId: msg.callId });
+                      });
+                    },
+                    cancel: () => {
+                      if (fetchState.streamClosed || fetchState.cancelled) return;
+                      fetchState.cancelled = true;
+                      fetchState.streamClosed = true;
+                      const resolvePull = fetchState.resolveResPull;
+                      fetchState.resolveResPull = null;
+                      fetchState.cleanupClientAbort();
+                      this.safePostToThread({ type: "fetch_res_cancel", callId: msg.callId });
+                      resolvePull?.();
+                    },
+                  },
+                  { highWaterMark: 0 },
+                );
+                response = new Response(body, {
+                  status: msg.status,
+                  statusText: msg.statusText,
+                  headers,
+                });
+              }
+            } catch (err) {
+              clearTimeout(pending.timer);
+              this.expire(msg.callId, "Invalid Worker response");
+              this.safePostToThread({ type: "fetch_res_cancel", callId: msg.callId });
+              fetchState.rejectResponse(err instanceof Error ? err : new Error(String(err)));
+              return;
+            }
+
+            clearTimeout(pending.timer);
+            fetchState.headResolved = true;
+            if (!msg.hasBody) {
+              if (
+                (pending.background > 0 || msg.reqBodyActive) &&
+                fetchState.beginPostResponseUploadHandoff(pending.deadlineAt, msg.reqBodyActive)
+              ) {
+                fetchState.deferredNullBodyResponse = response;
+              } else {
+                fetchState.streamClosed = true;
+                fetchState.cleanupClientAbort();
+                fetchState.resolveResponse(response);
+              }
+              return;
+            }
+            fetchState.resolveResponse(response);
+            return;
+          }
+
+          case "fetch_res_chunk": {
+            const fetchState = this.pendingCalls.get(msg.callId)?.fetch;
+            if (!fetchState || fetchState.streamClosed || fetchState.cancelled) return;
+            const resolvePull = fetchState.resolveResPull;
+            fetchState.resolveResPull = null;
+            try {
+              fetchState.streamController?.enqueue(msg.chunk);
+            } catch {
+              fetchState.cancelled = true;
+              fetchState.streamClosed = true;
+              fetchState.cleanupClientAbort();
+              this.safePostToThread({ type: "fetch_res_cancel", callId: msg.callId });
+            }
+            resolvePull?.();
+            return;
+          }
+
+          case "fetch_res_end": {
+            const pending = this.pendingCalls.get(msg.callId);
+            const fetchState = pending?.fetch;
+            if (!pending || !fetchState || fetchState.streamClosed) return;
+            if (
+              (pending.background > 0 || msg.reqBodyActive) &&
+              fetchState.beginPostResponseUploadHandoff(pending.deadlineAt, msg.reqBodyActive)
+            ) {
+              fetchState.resEndDeferred = true;
+              return;
+            }
+            fetchState.streamClosed = true;
+            const resolvePull = fetchState.resolveResPull;
+            fetchState.resolveResPull = null;
+            fetchState.cleanupClientAbort();
+            try {
+              fetchState.streamController?.close();
+            } catch {
+              // already closed
+            }
+            resolvePull?.();
+            return;
+          }
+
+          case "fetch_res_error": {
+            const fetchState = this.pendingCalls.get(msg.callId)?.fetch;
+            if (!fetchState || fetchState.streamClosed) return;
+            fetchState.resEndDeferred = false;
+            fetchState.streamClosed = true;
+            const resolvePull = fetchState.resolveResPull;
+            fetchState.resolveResPull = null;
+            fetchState.cleanupClientAbort();
+            try {
+              fetchState.streamController?.error(new Error(msg.error));
+            } catch {
+              // already errored or closed
+            }
+            resolvePull?.();
+            return;
+          }
+
           case "call_done": {
             const pending = this.pendingCalls.get(msg.callId);
             if (!pending) return;
             clearTimeout(pending.timer);
             pending.finished = true;
+            if (pending.fetch) {
+              const fetchState = pending.fetch;
+              if (!msg.ok || !pending.background) {
+                this.expire(msg.callId, msg.ok ? undefined : msg.error ?? "Worker fetch error");
+              }
+              if (!fetchState.headResolved) {
+                fetchState.cleanupClientAbort();
+                if (msg.ok) {
+                  fetchState.rejectResponse(
+                    new Error(`Worker "${this.manifest.name}" fetch() completed without a Response`),
+                  );
+                } else {
+                  fetchState.rejectResponse(
+                    this.callError(
+                      pending,
+                      msg.error ?? "Worker fetch handler error",
+                      msg.errorCode,
+                      msg.retryAfterSec,
+                    ),
+                  );
+                }
+              } else {
+                if (
+                  !fetchState.streamClosed &&
+                  !(msg.ok && (fetchState.resEndDeferred || fetchState.deferredNullBodyResponse))
+                ) {
+                  fetchState.streamClosed = true;
+                  const resolvePull = fetchState.resolveResPull;
+                  fetchState.resolveResPull = null;
+                  fetchState.cleanupClientAbort();
+                  try {
+                    if (msg.ok) fetchState.streamController?.close();
+                    else
+                      fetchState.streamController?.error(
+                        new Error(msg.error ?? "Worker fetch stream error"),
+                      );
+                  } catch {
+                    // already closed
+                  }
+                  resolvePull?.();
+                }
+                if (!msg.ok && !fetchState.cancelled) {
+                  this.deps.repo.logs.append({
+                    workerName: this.manifest.name,
+                    level: "error",
+                    source: "fetch",
+                    message: `${fetchState.label}: ${msg.error ?? "Worker fetch stream error"}`,
+                    durationMs: Date.now() - fetchState.startMs,
+                  });
+                }
+              }
+              return;
+            }
             if (!msg.ok || !pending.background) this.expire(msg.callId);
             if (msg.ok) {
               pending.resolve();
@@ -641,6 +882,384 @@ export class BunWorkerHost implements WorkerInstance {
     }
   }
 
+  async dispatchFetch(
+    request: Request,
+    timeoutMs = this.manifest.timeoutMs,
+    urlOverride?: string,
+  ): Promise<Response> {
+    if (this.closed) {
+      throw new WorkerClosedError(`Worker "${this.manifest?.name}" is closed`);
+    }
+    const startMs = Date.now();
+    const requestUrl = urlOverride ?? request.url;
+    const url = new URL(requestUrl);
+    const label = `${request.method.toUpperCase()} ${url.pathname}`;
+    let clientAborted = false;
+
+    try {
+      const accountCtx = await this.resolveExecutionAccountContext();
+      if (this.closed) {
+        throw new WorkerClosedError(`Worker "${this.manifest?.name}" is closed`);
+      }
+      if (request.signal.aborted) {
+        clientAborted = true;
+        throw new Error("Client aborted request");
+      }
+
+      const method = request.method.toUpperCase();
+      const hasBody = method !== "GET" && method !== "HEAD" && request.body !== null;
+      const serialized: SerializedFetchRequest = {
+        url: requestUrl,
+        method,
+        headers: Array.from(request.headers.entries()),
+        hasBody,
+      };
+      const callId = `call-${this.callSeq++}`;
+
+      return await new Promise<Response>((resolveResponse, rejectResponse) => {
+        const reqStream = hasBody ? request.body : null;
+        let reqReader: ReadableStreamDefaultReader<Uint8Array> | null = null;
+        let reqDone = !reqStream;
+        let reqError: string | null = null;
+        let waitingPull = false;
+        let workerConsumingReq = false;
+        let drainingForWaitUntil = false;
+        let reqLoopRunning = false;
+        const bufferedChunks: Uint8Array[] = [];
+        let bufferedBytes = 0;
+        let deferredUploadTimer: ReturnType<typeof setTimeout> | null = null;
+        let fetchState!: PendingFetch;
+
+        const clearDeferredUploadTimer = () => {
+          if (deferredUploadTimer) {
+            clearTimeout(deferredUploadTimer);
+            deferredUploadTimer = null;
+          }
+        };
+
+        const finishDeferredResponse = (deferredError?: Error) => {
+          clearDeferredUploadTimer();
+          if (!fetchState) return;
+          if (fetchState.deferredNullBodyResponse) {
+            const res = fetchState.deferredNullBodyResponse;
+            fetchState.deferredNullBodyResponse = null;
+            fetchState.streamClosed = true;
+            fetchState.cleanupClientAbort();
+            if (deferredError) {
+              fetchState.rejectResponse(deferredError);
+            } else {
+              fetchState.resolveResponse(res);
+            }
+          }
+          if (fetchState.resEndDeferred && !fetchState.streamClosed) {
+            fetchState.resEndDeferred = false;
+            fetchState.streamClosed = true;
+            const resolvePull = fetchState.resolveResPull;
+            fetchState.resolveResPull = null;
+            fetchState.cleanupClientAbort();
+            try {
+              if (deferredError) fetchState.streamController?.error(deferredError);
+              else fetchState.streamController?.close();
+            } catch {
+              // already closed
+            }
+            resolvePull?.();
+          }
+        };
+
+        const cancelRequestPump = (errorMessage?: string) => {
+          clearDeferredUploadTimer();
+          drainingForWaitUntil = false;
+          if (reqDone) {
+            finishDeferredResponse();
+            return;
+          }
+          reqDone = true;
+          if (reqReader) {
+            void reqReader.cancel(errorMessage ?? "cancelled").catch(() => {});
+            reqReader = null;
+          } else if (reqStream && !reqStream.locked) {
+            void reqStream.cancel(errorMessage ?? "cancelled").catch(() => {});
+          }
+          if (errorMessage) {
+            waitingPull = false;
+            reqError = errorMessage;
+            this.safePostToThread({
+              type: "fetch_req_error",
+              callId,
+              error: errorMessage,
+            });
+          } else if (waitingPull) {
+            waitingPull = false;
+            this.safePostToThread({ type: "fetch_req_end", callId });
+          }
+          finishDeferredResponse();
+        };
+
+        const advanceReqReader = () => {
+          if (reqLoopRunning || reqDone || !reqStream || this.closed) return;
+          reqLoopRunning = true;
+          void (async () => {
+            let idleReadTimer: ReturnType<typeof setTimeout> | null = null;
+            const clearIdleReadTimer = () => {
+              if (idleReadTimer) {
+                clearTimeout(idleReadTimer);
+                idleReadTimer = null;
+              }
+            };
+            try {
+              reqReader ??= reqStream.getReader();
+              while (!reqDone && !this.closed) {
+                const wantForPull = waitingPull;
+                // Allow reading at bufferedBytes === MAX so exact 1 MiB uploads still observe EOF.
+                const wantForDrain =
+                  drainingForWaitUntil && bufferedBytes <= MAX_WAITUNTIL_UPLOAD_BUFFER_BYTES;
+                if (!wantForPull && !wantForDrain) break;
+
+                // Bound stalled request uploads even after response headers have started streaming
+                // (e.g., `return new Response(request.body)`) without affecting SSE responses.
+                clearIdleReadTimer();
+                idleReadTimer = setTimeout(() => {
+                  idleReadTimer = null;
+                  if (reqDone) return;
+                  const timeoutMsg = `Worker "${this.manifest.name}" upload read timed out after ${timeoutMs}ms`;
+                  const err = new WorkerFetchTimeoutError(timeoutMsg);
+                  finishDeferredResponse(err);
+                  this.safePostToThread({ type: "cancel", callId, reason: "timeout" });
+                  this.expire(callId, timeoutMsg);
+                }, timeoutMs);
+
+                const { done, value } = await reqReader.read();
+                clearIdleReadTimer();
+                if (reqDone || this.closed) break;
+                if (done) {
+                  reqDone = true;
+                  drainingForWaitUntil = false;
+                  reqReader = null;
+                  if (waitingPull) {
+                    waitingPull = false;
+                    this.safePostToThread({ type: "fetch_req_end", callId });
+                  }
+                  finishDeferredResponse();
+                  break;
+                }
+                if (value && value.byteLength > 0) {
+                  if (waitingPull) {
+                    waitingPull = false;
+                    this.safePostToThread({ type: "fetch_req_chunk", callId, chunk: value });
+                  } else if (drainingForWaitUntil) {
+                    if (bufferedBytes + value.byteLength > MAX_WAITUNTIL_UPLOAD_BUFFER_BYTES) {
+                      if (workerConsumingReq) {
+                        // Active background upload: buffer this chunk and pause drain until Worker pulls.
+                        bufferedChunks.push(value);
+                        bufferedBytes += value.byteLength;
+                        break;
+                      }
+                      // Un-pulled upload exceeded cap: release deferred response without blocking.
+                      reqDone = true;
+                      drainingForWaitUntil = false;
+                      reqError = "Request body exceeded post-response background buffer limit";
+                      const r = reqReader;
+                      reqReader = null;
+                      void r?.cancel("buffer_limit").catch(() => {});
+                      finishDeferredResponse();
+                      break;
+                    }
+                    bufferedChunks.push(value);
+                    bufferedBytes += value.byteLength;
+                  }
+                }
+              }
+            } catch (err) {
+              clearIdleReadTimer();
+              if (!reqDone && !this.closed) {
+                reqDone = true;
+                drainingForWaitUntil = false;
+                reqReader = null;
+                const message = err instanceof Error ? err.message : String(err);
+                if (waitingPull) {
+                  waitingPull = false;
+                  this.safePostToThread({ type: "fetch_req_error", callId, error: message });
+                } else {
+                  reqError = message;
+                }
+                finishDeferredResponse();
+              }
+            } finally {
+              clearIdleReadTimer();
+              reqLoopRunning = false;
+              if (
+                !reqDone &&
+                !this.closed &&
+                (waitingPull ||
+                  (drainingForWaitUntil && bufferedBytes <= MAX_WAITUNTIL_UPLOAD_BUFFER_BYTES))
+              ) {
+                advanceReqReader();
+              }
+            }
+          })();
+        };
+
+        const pullRequestChunk = () => {
+          if (drainingForWaitUntil) {
+            workerConsumingReq = true;
+          }
+          if (bufferedChunks.length > 0) {
+            const next = bufferedChunks.shift()!;
+            bufferedBytes -= next.byteLength;
+            this.safePostToThread({ type: "fetch_req_chunk", callId, chunk: next });
+            advanceReqReader();
+            return;
+          }
+          if (reqError !== null) {
+            const message = reqError;
+            reqError = null;
+            this.safePostToThread({ type: "fetch_req_error", callId, error: message });
+            return;
+          }
+          if (reqDone || !reqStream || this.closed) {
+            this.safePostToThread({ type: "fetch_req_end", callId });
+            finishDeferredResponse();
+            return;
+          }
+          waitingPull = true;
+          advanceReqReader();
+        };
+
+        const beginPostResponseUploadHandoff = (
+          deadlineAt: number,
+          reqBodyActive = false,
+        ): boolean => {
+          workerConsumingReq = reqBodyActive || waitingPull;
+          if (reqDone || !reqStream || this.closed) return false;
+          if (!drainingForWaitUntil) {
+            drainingForWaitUntil = true;
+            const remainingMs = Math.max(1, deadlineAt - Date.now());
+            deferredUploadTimer = setTimeout(() => {
+              deferredUploadTimer = null;
+              if (reqDone) return;
+              const timeoutMsg = `Worker "${this.manifest.name}" upload timed out after ${timeoutMs}ms`;
+              const err = new WorkerFetchTimeoutError(timeoutMsg);
+              // Reject/error any deferred response FIRST, then deliver cancel BEFORE expiring
+              // so abort listeners fire and further host RPCs from this timed-out call are blocked.
+              finishDeferredResponse(err);
+              this.safePostToThread({ type: "cancel", callId, reason: "timeout" });
+              this.expire(callId, timeoutMsg);
+            }, remainingMs);
+            advanceReqReader();
+          }
+          return !reqDone;
+        };
+
+        const onClientAbort = () => {
+          const call = this.pendingCalls.get(callId);
+          if (!call || !call.fetch) return;
+          if (!call.fetch.headResolved) {
+            clientAborted = true;
+            clearTimeout(call.timer);
+            // Send cancel BEFORE expire() rejects pending upload reads so abort listeners fire reliably.
+            this.safePostToThread({ type: "cancel", callId, reason: "client_disconnect" });
+            this.expire(callId, "Client aborted request");
+            rejectResponse(new Error("Client aborted request"));
+          } else {
+            // Notify Worker of client disconnect BEFORE settling any deferred response or erroring
+            // the upload stream so request.signal abort listeners always observe the disconnect.
+            if (!call.fetch.cancelled) {
+              call.fetch.cancelled = true;
+              this.safePostToThread({ type: "fetch_res_cancel", callId });
+            }
+            if (call.fetch.deferredNullBodyResponse || call.fetch.resEndDeferred) {
+              clientAborted = true;
+              finishDeferredResponse(new Error("Client aborted request"));
+            }
+            if (!reqDone) {
+              call.fetch.cancelRequestPump("Client aborted request");
+            }
+            if (!call.fetch.streamClosed) {
+              call.fetch.streamClosed = true;
+              const resolvePull = call.fetch.resolveResPull;
+              call.fetch.resolveResPull = null;
+              try {
+                call.fetch.streamController?.close();
+              } catch {
+                // already closed
+              }
+              resolvePull?.();
+            }
+          }
+        };
+
+        let abortCleaned = false;
+        const cleanupClientAbort = () => {
+          if (abortCleaned) return;
+          abortCleaned = true;
+          request.signal.removeEventListener("abort", onClientAbort);
+        };
+        request.signal.addEventListener("abort", onClientAbort, { once: true });
+
+        const timer = setTimeout(() => {
+          const call = this.pendingCalls.get(callId);
+          if (!call || call.fetch?.headResolved) return;
+          const timeoutMsg = `Worker "${this.manifest.name}" timed out after ${timeoutMs}ms`;
+          // Send cancel BEFORE expire() rejects pending upload reads so abort listeners fire reliably.
+          this.safePostToThread({ type: "cancel", callId, reason: "timeout" });
+          this.expire(callId, timeoutMsg);
+          rejectResponse(new WorkerFetchTimeoutError(timeoutMsg));
+        }, timeoutMs);
+
+        fetchState = {
+          headResolved: false,
+          cancelled: false,
+          resolveResponse,
+          rejectResponse,
+          streamController: null,
+          resolveResPull: null,
+          streamClosed: false,
+          resEndDeferred: false,
+          deferredNullBodyResponse: null,
+          beginPostResponseUploadHandoff,
+          pullRequestChunk,
+          cancelRequestPump,
+          cleanupClientAbort,
+          startMs,
+          label,
+        };
+
+        this.pendingCalls.set(callId, {
+          resolve: () => {},
+          reject: rejectResponse,
+          timer,
+          controller: new AbortController(),
+          background: 0,
+          finished: false,
+          sent: 0,
+          externalEffectStarted: false,
+          timeoutMs,
+          deadlineAt: Date.now() + timeoutMs,
+          fetch: fetchState,
+        });
+
+        this.postToThread({
+          type: "dispatch_fetch",
+          callId,
+          request: serialized,
+          ...accountCtx,
+        });
+      });
+    } catch (err) {
+      if (!clientAborted) {
+        this.deps.repo.logs.append({
+          workerName: this.manifest.name,
+          level: "error",
+          source: "fetch",
+          message: `${label}: ${err instanceof Error ? err.message : String(err)}`,
+          durationMs: Date.now() - startMs,
+        });
+      }
+      throw err;
+    }
+  }
+
   // Swap only after init and timer handover commit. A failed candidate never publishes.
   async activatePresence(previous?: BunWorkerHost): Promise<void> {
     await this.deps.hub.presence.replace(previous?.watches, this.watches).catch((error) => {
@@ -690,7 +1309,29 @@ export class BunWorkerHost implements WorkerInstance {
     for (const pending of this.pendingCalls.values()) {
       clearTimeout(pending.timer);
       pending.controller.abort();
-      pending.reject(this.callError(pending, `Worker "${label}" thread exited unexpectedly`));
+      if (pending.fetch) {
+        const hadDeferredNull = pending.fetch.deferredNullBodyResponse !== null;
+        pending.fetch.deferredNullBodyResponse = null;
+        pending.fetch.resEndDeferred = false;
+        pending.fetch.cancelRequestPump();
+        pending.fetch.cleanupClientAbort();
+        const err = new WorkerClosedError(`Worker "${label}" thread exited unexpectedly`);
+        if (!pending.fetch.headResolved || hadDeferredNull) {
+          pending.fetch.rejectResponse(err);
+        } else if (!pending.fetch.streamClosed) {
+          pending.fetch.streamClosed = true;
+          const resolvePull = pending.fetch.resolveResPull;
+          pending.fetch.resolveResPull = null;
+          try {
+            pending.fetch.streamController?.error(err);
+          } catch {
+            // already closed
+          }
+          resolvePull?.();
+        }
+      } else {
+        pending.reject(this.callError(pending, `Worker "${label}" thread exited unexpectedly`));
+      }
     }
     this.pendingCalls.clear();
     void this.deps.hub.presence.replace(this.watches).catch((error) => {
@@ -705,7 +1346,29 @@ export class BunWorkerHost implements WorkerInstance {
       for (const pending of this.pendingCalls.values()) {
         clearTimeout(pending.timer);
         pending.controller.abort();
-        pending.reject(this.callError(pending, "Worker shut down"));
+        if (pending.fetch) {
+          const hadDeferredNull = pending.fetch.deferredNullBodyResponse !== null;
+          pending.fetch.deferredNullBodyResponse = null;
+          pending.fetch.resEndDeferred = false;
+          pending.fetch.cancelRequestPump();
+          pending.fetch.cleanupClientAbort();
+          const err = new WorkerClosedError("Worker shut down");
+          if (!pending.fetch.headResolved || hadDeferredNull) {
+            pending.fetch.rejectResponse(err);
+          } else if (!pending.fetch.streamClosed) {
+            pending.fetch.streamClosed = true;
+            const resolvePull = pending.fetch.resolveResPull;
+            pending.fetch.resolveResPull = null;
+            try {
+              pending.fetch.streamController?.error(err);
+            } catch {
+              // already closed
+            }
+            resolvePull?.();
+          }
+        } else {
+          pending.reject(this.callError(pending, "Worker shut down"));
+        }
       }
       this.pendingCalls.clear();
       this.thread.terminate();
@@ -718,8 +1381,14 @@ export class BunWorkerHost implements WorkerInstance {
     await this.stdioMcp.closeAll(stdioBudgetMs);
   }
 
-  private expire(callId: string): void {
-    this.pendingCalls.get(callId)?.controller.abort();
+  private expire(callId: string, reqError?: string): void {
+    const call = this.pendingCalls.get(callId);
+    if (!call) return;
+    if (call.fetch) {
+      call.fetch.cancelRequestPump(reqError);
+      call.fetch.cleanupClientAbort();
+    }
+    call.controller.abort();
     this.pendingCalls.delete(callId);
   }
 

@@ -131,6 +131,9 @@ function fake(overrides: Partial<WorkerInstance> = {}): WorkerInstance {
     async dispatchEvent() {},
     async dispatchCron() {},
     async dispatchTimer() {},
+    async dispatchFetch() {
+      return new Response("ok");
+    },
     async shutdown() {},
     ...overrides,
   };

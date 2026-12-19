@@ -18,7 +18,7 @@ export function daemonAccounts(config: SwkrConfig) {
 export async function runDaemon(config: SwkrConfig): Promise<void> {
   const accounts = daemonAccounts(config);
   mkdirSync(config.workersDir, { recursive: true, mode: 0o700 });
-  let container: SlackWorkersContainer;
+  let container!: SlackWorkersContainer;
 
   let state: DaemonState = "starting";
   const ipc = new DaemonIpcServer({
@@ -72,6 +72,9 @@ export async function runDaemon(config: SwkrConfig): Promise<void> {
   }
   if (state === "starting") {
     state = "ready";
-    console.log(`[swkr daemon] ready (socket=${config.socketPath}).`);
+    const httpInfo = container.http?.info;
+    console.log(
+      `[swkr daemon] ready (socket=${config.socketPath}, http=${httpInfo ? httpInfo.url : "disabled"}).`,
+    );
   }
 }

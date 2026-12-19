@@ -25,7 +25,7 @@ const host = process.platform + "-" + process.arch;
 const targets = ["darwin-arm64", "darwin-x64", "linux-x64", "linux-arm64"];
 const names = targets.map((target) => "@lftk/swkr-" + target);
 const node = Bun.which("node")!;
-const env = { HOME: root, SWKR_HOME: root, PATH: join(root, "empty") };
+const env = { HOME: root, SWKR_HOME: root, SWKR_HTTP_PORT: "0", PATH: join(root, "empty") };
 
 beforeAll(() => {
   expect(node).toBeTruthy();

@@ -116,6 +116,7 @@ export async function startDaemon(config: SwkrConfig, restart = false) {
         console.log(`Slack Workers ${action} (pid=${status.pid})`);
         console.log(`  Accounts: ${connected}/${status.accounts.length} connected`);
         console.log(`  Workers:  ${status.workers.length} active`);
+        if (status.http) console.log(`  HTTP:     ${status.http.url}`);
         if (connected < status.accounts.length)
           console.log("  Run swkr status --verbose to inspect account errors.");
         else console.log("  Run swkr status or swkr logs -f for details.");
