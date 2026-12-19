@@ -37,6 +37,13 @@ export interface EnvRpcMap {
 
 export type EnvRpcMethod = keyof EnvRpcMap;
 
+export interface SerializedFetchRequest {
+  url: string;
+  method: string;
+  headers: [string, string][];
+  hasBody: boolean;
+}
+
 export type HostCallPayload =
   | { type: "init"; accountId: string | null; selfUserId: string | null }
   | ({ type: "dispatch_event" } & LiveEvent)
@@ -50,6 +57,12 @@ export type HostCallPayload =
       type: "dispatch_cron";
       expression: string;
       scheduledTime: number;
+      accountId: string | null;
+      selfUserId: string | null;
+    }
+  | {
+      type: "dispatch_fetch";
+      request: SerializedFetchRequest;
       accountId: string | null;
       selfUserId: string | null;
     }
@@ -75,8 +88,13 @@ export type HostToWorkerMessage =
   | { type: "mcp_stdio_message"; connectionId: string; line: string }
   | { type: "mcp_stdio_error"; connectionId: string; error: string }
   | { type: "mcp_stdio_closed"; connectionId: string; reason?: string }
-  | { type: "cancel"; callId: string }
+  | { type: "cancel"; callId: string; reason?: string }
   | { type: "abort_active" }
+  | { type: "fetch_req_chunk"; callId: string; chunk: Uint8Array }
+  | { type: "fetch_req_end"; callId: string }
+  | { type: "fetch_req_error"; callId: string; error: string }
+  | { type: "fetch_res_pull"; callId: string }
+  | { type: "fetch_res_cancel"; callId: string }
   | HostCallMessage;
 
 export type WorkerToHostMessage =
@@ -90,6 +108,20 @@ export type WorkerToHostMessage =
       errorCode?: string;
       retryAfterSec?: number;
     }
+  | { type: "fetch_req_pull"; callId: string }
+  | { type: "fetch_req_cancel"; callId: string }
+  | {
+      type: "fetch_res_head";
+      callId: string;
+      status: number;
+      statusText: string;
+      headers: [string, string][];
+      hasBody: boolean;
+      reqBodyActive?: boolean;
+    }
+  | { type: "fetch_res_chunk"; callId: string; chunk: Uint8Array }
+  | { type: "fetch_res_end"; callId: string; reqBodyActive?: boolean }
+  | { type: "fetch_res_error"; callId: string; error: string }
   | { type: "background"; callId: string; delta: 1 | -1 }
   | { type: "env_call"; callId: string; rpcId: string; method: EnvRpcMethod; args: unknown[] }
   | { type: "cancel_rpc"; rpcId: string }

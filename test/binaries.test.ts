@@ -30,7 +30,7 @@ afterAll(() => rmSync(bin, { recursive: true, force: true }));
 async function harness(handler?: Parameters<typeof localSlack>[0]) {
   const home = mkdtempSync("/tmp/swkr-e2e-");
   // Installed CLI and its detached child must work away from the repo with no Bun on PATH.
-  const env = { HOME: home, SWKR_HOME: home, PATH: join(home, "empty") };
+  const env = { HOME: home, SWKR_HOME: home, SWKR_HTTP_PORT: "0", PATH: join(home, "empty") };
   const options = { cwd: home, env, stdout: "pipe", stderr: "pipe" } as const;
   const mock = localSlack(handler);
   const src = join(home, "src");

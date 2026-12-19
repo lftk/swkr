@@ -5,6 +5,7 @@ import { loadGlobalAiConfig, type SwkrConfig } from "../config.ts";
 import { DaemonIpcClient } from "../daemon/ipc-client.ts";
 import { CronScheduler } from "../runtime/cron.ts";
 import { EventDispatcher } from "../runtime/dispatcher.ts";
+import { formatWorkerFetchUrl, WorkerHttpServer } from "../runtime/http-server.ts";
 import { TimerScheduler } from "../runtime/timers.ts";
 import { BlockedExecutionError } from "../slack/errors.ts";
 import { type ApiCallOptions, type SlackHubSurface } from "../slack/hub.ts";
@@ -84,7 +85,15 @@ class DaemonSlackProxy implements SlackHubSurface {
   }
 }
 
-export async function runDevSession(baseConfig: SwkrConfig, targetDir: string): Promise<void> {
+export interface DevSessionOptions {
+  port?: number;
+}
+
+export async function runDevSession(
+  baseConfig: SwkrConfig,
+  targetDir: string,
+  opts: DevSessionOptions = {},
+): Promise<void> {
   if (!existsSync(targetDir)) {
     throw new Error(`Target path does not exist: ${targetDir}`);
   }
@@ -114,6 +123,16 @@ export async function runDevSession(baseConfig: SwkrConfig, targetDir: string): 
   const timers = new TimerScheduler(repo);
   const proxy = new DaemonSlackProxy(ipc, accounts);
   const dispatcher = new EventDispatcher(repo);
+  const httpServer =
+    opts.port !== undefined
+      ? new WorkerHttpServer({ port: opts.port, mode: "dev", allowPortFallback: false })
+      : baseConfig.http.enabled
+        ? new WorkerHttpServer({
+            port: baseConfig.http.port === 0 ? 0 : Math.min(65535, baseConfig.http.port + 1),
+            mode: "dev",
+            allowPortFallback: true,
+          })
+        : null;
   const loader = createWorkerLoader(
     {
       hub: proxy,
@@ -129,6 +148,7 @@ export async function runDevSession(baseConfig: SwkrConfig, targetDir: string): 
     },
     dispatcher,
     cron,
+    httpServer,
   );
 
   const streamAbort = new AbortController();
@@ -139,6 +159,7 @@ export async function runDevSession(baseConfig: SwkrConfig, targetDir: string): 
   const cleanup = async () => {
     if (cleanedUp) return;
     cleanedUp = true;
+    httpServer?.stop();
     proxy.presence.disconnect();
     streamAbort.abort();
     if (accountRefreshTimer) {
@@ -146,6 +167,7 @@ export async function runDevSession(baseConfig: SwkrConfig, targetDir: string): 
       accountRefreshTimer = null;
     }
     cron.stop();
+    loader.abortAll();
     await timers.stop();
     await loader.stopAll();
     await ipc.clearDevPresence(sessionId);
@@ -169,6 +191,8 @@ export async function runDevSession(baseConfig: SwkrConfig, targetDir: string): 
       `[swkr dev] attached to daemon (pid=${health.pid}, dir=${targetDir}, accounts=${accounts.length}, live writes enabled, state=in-memory)`,
     );
 
+    // Reserve the dev HTTP port BEFORE loading/initializing Workers.
+    const httpInfo = httpServer?.start({ ready: false }) ?? null;
     await loader.loadDirectory(targetDir, { watch: true });
     if (loader.listWorkers().length === 0) {
       throw new Error(`No Slack Worker entry found in ${targetDir}`);
@@ -177,6 +201,15 @@ export async function runDevSession(baseConfig: SwkrConfig, targetDir: string): 
       if (installedNames.has(manifest.name)) {
         console.warn(
           `[swkr dev] "${manifest.name}" is also running in the daemon. Both can write to Slack.`,
+        );
+      }
+    }
+    httpServer?.markReady();
+    if (httpInfo) {
+      console.log(`[swkr dev] HTTP server listening on ${httpInfo.url}`);
+      for (const worker of httpServer!.listFetchWorkers()) {
+        console.log(
+          `[swkr dev]   ${worker.manifest.name} -> ${formatWorkerFetchUrl(worker.manifest.name, httpInfo.port)}`,
         );
       }
     }
