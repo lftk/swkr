@@ -7,6 +7,7 @@ import type { WorkerLogRow } from "../storage/repository.ts";
 import type { DaemonIpcApp } from "./ipc-server.ts";
 import type {
   DaemonHealthResponse,
+  DaemonPurgeDbResponse,
   DaemonReloadResponse,
   DaemonStatusResponse,
   DevSlackCallResponse,
@@ -111,6 +112,25 @@ export class DaemonIpcClient {
     }
     if (!res.ok) throw new Error("Activation failed: " + (await res.text()));
     return (await res.json()) as DaemonReloadResponse;
+  }
+
+  async purgeWorkerDb(
+    name: string,
+    expected?: { expectedPid?: number; expectedDbPath?: string; expectedWorkersDir?: string },
+  ): Promise<DaemonPurgeDbResponse | null> {
+    if (!existsSync(this.socketPath)) return null;
+    let res;
+    try {
+      res = await this.rpc.workers["purge-db"].$post(
+        { json: { name, ...expected } },
+        { init: { signal: AbortSignal.timeout(30_000) } },
+      );
+    } catch (err) {
+      if (isConnRefused(err)) return null;
+      throw new Error("Database purge unconfirmed: " + err);
+    }
+    if (!res.ok) throw new Error("Database purge failed: " + (await res.text()));
+    return (await res.json()) as DaemonPurgeDbResponse;
   }
 
   async listLogs(opts?: { workerName?: string; limit?: number }): Promise<WorkerLogRow[] | null> {

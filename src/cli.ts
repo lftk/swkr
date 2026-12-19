@@ -12,6 +12,7 @@ import { runLogsCommand } from "./commands/logs.ts";
 import { runSecretCommand } from "./commands/secret.ts";
 import { printStatus } from "./commands/status.ts";
 import {
+  hasDiscoverableWorker,
   installWorker,
   prepareInstallPlan,
   workerDirectory,
@@ -26,6 +27,12 @@ import { runDaemon } from "./daemon/run.ts";
 import { DaemonIpcClient } from "./daemon/ipc-client.ts";
 import { openDatabase } from "./storage/db.ts";
 import { SlackWorkersRepository } from "./storage/repository.ts";
+import {
+  acquireDatabaseOwnerLock,
+  assertWorkerDbRootDoesNotOverlapWorkersDir,
+  hasWorkerDatabase,
+  purgeWorkerDatabaseAsync,
+} from "./storage/worker-db.ts";
 import { loadWorkerConfig, resolveWorkerEntry } from "./worker-config.ts";
 
 async function withRepo<T>(
@@ -49,6 +56,11 @@ function resolveWorkerNameArg(arg?: string): string {
 }
 
 async function main(): Promise<void> {
+  if (process.env.SWKR_DB_WORKER === "1" && typeof process.send === "function") {
+    const { runWorkerDbProcess } = await import("./storage/worker-db-thread.ts");
+    runWorkerDbProcess();
+    return;
+  }
   const argv = process.argv.slice(2);
   if (argv.length === 1 && (argv[0] === "--version" || argv[0] === "-v")) {
     console.log("swkr " + describeVersion(runtimeVersion));
@@ -133,13 +145,32 @@ async function handleInstall({ args, flags }: CommandArgs): Promise<void> {
   const config = loadConfig();
 
   const ipc = new DaemonIpcClient(config.socketPath);
-  const before = (await assertDaemonMatchesLocal(ipc, config))?.health ?? null;
+  const initialHealth = (await assertDaemonMatchesLocal(ipc, config))?.health ?? null;
   const prepared = await prepareInstallPlan(sourceArg, {
     nameOverride: flags.get("--name"),
+    onBeforeEvaluate: ({ requiresAiCapability }) => {
+      if (
+        initialHealth &&
+        !(initialHealth.capabilities ?? []).includes("ai-v1") &&
+        requiresAiCapability
+      ) {
+        throw new Error(
+          `Running daemon (pid=${initialHealth.pid}) does not support AI Workers or bundled skills (missing capability "ai-v1"). Run "swkr restart" before installing.`,
+        );
+      }
+    },
   });
+  // Refresh daemon identity, paths, and capabilities right before publishing files so a
+  // daemon started or replaced during bundling cannot receive an incompatible Worker.
+  const before = (await assertDaemonMatchesLocal(ipc, config))?.health ?? null;
   if (before && !(before.capabilities ?? []).includes("ai-v1") && prepared.requiresAiCapability) {
     throw new Error(
       `Running daemon (pid=${before.pid}) does not support AI Workers or bundled skills (missing capability "ai-v1"). Run "swkr restart" before installing.`,
+    );
+  }
+  if (before && !(before.capabilities ?? []).includes("db-v1") && prepared.requiresDbCapability) {
+    throw new Error(
+      `Running daemon (pid=${before.pid}) does not support Worker databases (env.db; missing capability "db-v1"). Run "swkr restart" before installing.`,
     );
   }
   const res = await installWorker(sourceArg, config.workersDir, {
@@ -188,14 +219,107 @@ async function handleUninstall({ args, flags }: CommandArgs): Promise<void> {
   const workerName = resolveWorkerNameArg(args[0]);
   const config = loadConfig();
   const ipc = new DaemonIpcClient(config.socketPath);
-  await assertDaemonMatchesLocal(ipc, config);
+  const live = await assertDaemonMatchesLocal(ipc, config);
+  const purge = flags.has("--purge");
+  if (purge) {
+    assertWorkerDbRootDoesNotOverlapWorkersDir(config.dbPath, config.workersDir);
+  }
+  const targetDir = workerDirectory(config.workersDir, workerName);
+
+  // Fail fast before mutating installed files if a running daemon lacks db-v1 for purge,
+  // or if another daemon owns config.dbPath (e.g. on a different socketPath).
+  if (
+    purge &&
+    live &&
+    !(live.health.capabilities ?? []).includes("db-v1") &&
+    hasWorkerDatabase(config.dbPath, workerName)
+  ) {
+    throw new Error(
+      `Running daemon (pid=${live.health.pid}) does not support coordinated database purge (missing capability "db-v1"). Run "swkr restart" and retry.`,
+    );
+  }
+  if (purge && !live) {
+    const probeLock = acquireDatabaseOwnerLock(config.dbPath);
+    probeLock?.release();
+  }
+
+  const purgeDbCoordinated = async (clearOfflineState?: () => void): Promise<boolean> => {
+    // Re-check live daemon availability right before purging so a daemon that started
+    // during uninstall/reload cannot be bypassed via uncoordinated offline file deletion,
+    // and a daemon that vanished mid-command fails closed.
+    const currentLive = await assertDaemonMatchesLocal(ipc, config);
+    if (currentLive) {
+      if ((currentLive.health.capabilities ?? []).includes("db-v1")) {
+        const res = await ipc.purgeWorkerDb(workerName, {
+          expectedPid: currentLive.health.pid,
+          expectedDbPath: config.dbPath,
+          expectedWorkersDir: config.workersDir,
+        });
+        if (res === null) {
+          throw new Error(
+            `Running daemon (pid=${currentLive.health.pid}) became unreachable before acknowledging database purge; refusing uncoordinated cleanup. Retry once the daemon has stopped or restarted.`,
+          );
+        }
+        return true;
+      } else if (hasWorkerDatabase(config.dbPath, workerName)) {
+        throw new Error(
+          `Running daemon (pid=${currentLive.health.pid}) does not support coordinated database purge (missing capability "db-v1"). Run "swkr restart" and retry.`,
+        );
+      }
+    } else if (live) {
+      throw new Error(
+        `Running daemon (pid=${live.health.pid}) became unreachable before acknowledging database purge; refusing uncoordinated cleanup. Retry once the daemon has stopped or restarted.`,
+      );
+    }
+    const offlineLock = acquireDatabaseOwnerLock(config.dbPath);
+    try {
+      const assertNotDiscoverable = () => {
+        if (
+          resolveWorkerEntry(targetDir, { preferBundle: true }) ||
+          hasDiscoverableWorker(config.workersDir, workerName)
+        ) {
+          throw new Error(
+            `Worker "${workerName}" is still discoverable in ${config.workersDir}; refusing to purge database.`,
+          );
+        }
+        assertWorkerDbRootDoesNotOverlapWorkersDir(config.dbPath, config.workersDir);
+      };
+      await purgeWorkerDatabaseAsync(config.dbPath, workerName, {
+        beforeEachAttempt: assertNotDiscoverable,
+      });
+      clearOfflineState?.();
+      return true;
+    } finally {
+      offlineLock?.release();
+    }
+  };
+
   await withRepo(async (repo) => {
-    const purge = flags.has("--purge");
     const removedFiles = uninstallWorker(workerName, config.workersDir);
     if (!removedFiles) {
-      if (purge && repo.hasWorkerState(workerName)) {
-        await ipc.reloadWorker(workerName);
-        repo.clearWorkerState(workerName, true);
+      const activeOrStandalone =
+        Boolean(live?.status.workers.some((w) => w.name === workerName)) ||
+        hasDiscoverableWorker(config.workersDir, workerName);
+      if (activeOrStandalone) {
+        throw new Error(
+          `Worker "${workerName}" is an active or standalone Worker in ${config.workersDir}; refusing to purge data.`,
+        );
+      }
+      if (purge && (repo.hasWorkerState(workerName) || hasWorkerDatabase(config.dbPath, workerName))) {
+        const reloadRes = await ipc.reloadWorker(workerName);
+        if (
+          reloadRes?.reloaded.includes(workerName) ||
+          resolveWorkerEntry(targetDir, { preferBundle: true }) ||
+          hasDiscoverableWorker(config.workersDir, workerName)
+        ) {
+          throw new Error(
+            `Worker "${workerName}" was reinstalled concurrently; refusing to purge retained data.`,
+          );
+        }
+        const cleared = await purgeDbCoordinated(() => repo.clearWorkerState(workerName, true));
+        if (!cleared) {
+          repo.clearWorkerState(workerName, true);
+        }
         console.log(`Purged retained data for uninstalled Worker "${workerName}".`);
         return;
       }
@@ -203,12 +327,27 @@ async function handleUninstall({ args, flags }: CommandArgs): Promise<void> {
       process.exit(1);
     }
 
-    await ipc.reloadWorker(workerName);
-    repo.clearWorkerState(workerName, purge);
+    const reloadRes = await ipc.reloadWorker(workerName);
+    if (
+      reloadRes?.reloaded.includes(workerName) ||
+      resolveWorkerEntry(targetDir, { preferBundle: true }) ||
+      hasDiscoverableWorker(config.workersDir, workerName)
+    ) {
+      throw new Error(
+        `Worker "${workerName}" is still discoverable or was reinstalled in ${config.workersDir}; aborting data cleanup.`,
+      );
+    }
+    let cleared = false;
+    if (purge) {
+      cleared = await purgeDbCoordinated(() => repo.clearWorkerState(workerName, true));
+    }
+    if (!cleared) {
+      repo.clearWorkerState(workerName, purge);
+    }
     console.log(
       purge
         ? "Purged Worker data."
-        : `Retained KV, secrets and logs for same-name reuse. Run swkr uninstall ${workerName} --purge to delete them.`,
+        : `Retained KV, database, secrets and logs for same-name reuse. Run swkr uninstall ${workerName} --purge to delete them.`,
     );
     console.log(`Uninstalled Worker "${workerName}" from ${config.workersDir}`);
   });

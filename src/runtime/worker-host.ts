@@ -7,6 +7,7 @@ import type { PresenceWatches } from "../slack/presence.ts";
 import type { LiveEvent } from "../slack/event.ts";
 import type {
   AiWorkerConfig,
+  DbParam,
   KvSetOptions,
   SetTimerOptions,
   SlackTimerEvent,
@@ -24,9 +25,11 @@ import {
 import { classifySlackMethod } from "../slack/method-policy.ts";
 import type { SlackHubSurface } from "../slack/hub.ts";
 import type { SlackWorkersRepository, WorkerLogLevel } from "../storage/repository.ts";
+import { isDbMutatedError, WorkerDbManager } from "../storage/worker-db.ts";
 import { findWorkerProject, suggestWorkerName } from "../worker-config.ts";
 import type { TimerScheduler } from "./timers.ts";
 import type {
+  DbBatchStatement,
   EnvRpcMethod,
   HostCallPayload,
   HostToWorkerMessage,
@@ -37,6 +40,7 @@ export interface WorkerRuntimeDeps {
   hub: SlackHubSurface;
   repo: SlackWorkersRepository;
   timers: TimerScheduler;
+  workerDbs?: WorkerDbManager;
   homeDir?: string;
   getAiConfig?: () => { ai?: AiWorkerConfig; error?: string };
   getExtraSecrets?: (
@@ -57,9 +61,11 @@ export interface WorkerInstance {
 
 interface PendingCall {
   controller: AbortController;
+  dbController: AbortController;
   background: number;
   finished: boolean;
   sent: number;
+  dbPendingOps: number;
   externalEffectStarted: boolean;
   timeoutMs: number;
   deadlineAt: number;
@@ -83,6 +89,8 @@ export class BunWorkerHost implements WorkerInstance {
   private readonly activeRpcAborts = new Map<string, AbortController>();
   private callSeq = 1;
   private readonly pendingCalls = new Map<string, PendingCall>();
+  private fallbackWorkerDbs: WorkerDbManager | null = null;
+  private dbReleasePromise: Promise<void> | null = null;
   private closed = false;
 
   private constructor(
@@ -547,6 +555,166 @@ export class BunWorkerHost implements WorkerInstance {
       case "kv.list":
         return repo.kv.list(workerName, typeof args[0] === "string" ? args[0] : "");
 
+      case "db.exec": {
+        const signal = AbortSignal.any([
+          call.dbController.signal,
+          rpcSignal,
+          AbortSignal.timeout(call.timeoutMs),
+        ]);
+        let tracked = false;
+        try {
+          const out = await this.getWorkerDbs().exec(workerName, args[0] as string, {
+            ownerId: this.activationId,
+            signal,
+            onStart: () => {
+              tracked = true;
+              call.dbPendingOps++;
+            },
+            onReadOnly: () => {
+              if (tracked) {
+                tracked = false;
+                call.dbPendingOps--;
+              }
+            },
+          });
+          if (out.mutated) call.externalEffectStarted = true;
+          return undefined;
+        } catch (err) {
+          if (isDbMutatedError(err)) call.externalEffectStarted = true;
+          throw err;
+        } finally {
+          if (tracked) call.dbPendingOps--;
+        }
+      }
+      case "db.all": {
+        const [sql, params] = args as [string, DbParam[]];
+        const signal = AbortSignal.any([
+          call.dbController.signal,
+          rpcSignal,
+          AbortSignal.timeout(call.timeoutMs),
+        ]);
+        let tracked = false;
+        try {
+          const out = await this.getWorkerDbs().all(workerName, sql, params, {
+            ownerId: this.activationId,
+            signal,
+            onStart: () => {
+              tracked = true;
+              call.dbPendingOps++;
+            },
+            onReadOnly: () => {
+              if (tracked) {
+                tracked = false;
+                call.dbPendingOps--;
+              }
+            },
+          });
+          if (out.mutated) call.externalEffectStarted = true;
+          return out.result;
+        } catch (err) {
+          if (isDbMutatedError(err)) call.externalEffectStarted = true;
+          throw err;
+        } finally {
+          if (tracked) call.dbPendingOps--;
+        }
+      }
+      case "db.first": {
+        const [sql, params] = args as [string, DbParam[]];
+        const signal = AbortSignal.any([
+          call.dbController.signal,
+          rpcSignal,
+          AbortSignal.timeout(call.timeoutMs),
+        ]);
+        let tracked = false;
+        try {
+          const out = await this.getWorkerDbs().first(workerName, sql, params, {
+            ownerId: this.activationId,
+            signal,
+            onStart: () => {
+              tracked = true;
+              call.dbPendingOps++;
+            },
+            onReadOnly: () => {
+              if (tracked) {
+                tracked = false;
+                call.dbPendingOps--;
+              }
+            },
+          });
+          if (out.mutated) call.externalEffectStarted = true;
+          return out.result;
+        } catch (err) {
+          if (isDbMutatedError(err)) call.externalEffectStarted = true;
+          throw err;
+        } finally {
+          if (tracked) call.dbPendingOps--;
+        }
+      }
+      case "db.run": {
+        const [sql, params] = args as [string, DbParam[]];
+        const signal = AbortSignal.any([
+          call.dbController.signal,
+          rpcSignal,
+          AbortSignal.timeout(call.timeoutMs),
+        ]);
+        let tracked = false;
+        try {
+          const out = await this.getWorkerDbs().run(workerName, sql, params, {
+            ownerId: this.activationId,
+            signal,
+            onStart: () => {
+              tracked = true;
+              call.dbPendingOps++;
+            },
+            onReadOnly: () => {
+              if (tracked) {
+                tracked = false;
+                call.dbPendingOps--;
+              }
+            },
+          });
+          if (out.mutated) call.externalEffectStarted = true;
+          return out.result;
+        } catch (err) {
+          if (isDbMutatedError(err)) call.externalEffectStarted = true;
+          throw err;
+        } finally {
+          if (tracked) call.dbPendingOps--;
+        }
+      }
+      case "db.batch": {
+        const [statements] = args as [DbBatchStatement[]];
+        const signal = AbortSignal.any([
+          call.dbController.signal,
+          rpcSignal,
+          AbortSignal.timeout(call.timeoutMs),
+        ]);
+        let tracked = false;
+        try {
+          const out = await this.getWorkerDbs().batch(workerName, statements, {
+            ownerId: this.activationId,
+            signal,
+            onStart: () => {
+              tracked = true;
+              call.dbPendingOps++;
+            },
+            onReadOnly: () => {
+              if (tracked) {
+                tracked = false;
+                call.dbPendingOps--;
+              }
+            },
+          });
+          if (out.mutated) call.externalEffectStarted = true;
+          return out.result;
+        } catch (err) {
+          if (isDbMutatedError(err)) call.externalEffectStarted = true;
+          throw err;
+        } finally {
+          if (tracked) call.dbPendingOps--;
+        }
+      }
+
       case "timers.set": {
         if (!this.manifest.hasTimer) {
           throw new Error(
@@ -651,7 +819,14 @@ export class BunWorkerHost implements WorkerInstance {
   abortActiveCalls(): void {
     if (this.closed) return;
     for (const pending of this.pendingCalls.values()) {
+      // Always abort Slack/external RPCs (preserving queued Slack write cancellation on unload).
       pending.controller.abort();
+      // Preserve env.db access for completed handlers' ctx.waitUntil() tasks during the graceful
+      // shutdown budget; unfinished handlers' DB calls are cancelled immediately, and close()
+      // aborts everything once shutdown completes or times out.
+      if (!pending.finished) {
+        pending.dbController.abort();
+      }
     }
     try {
       this.postToThread({ type: "abort_active" });
@@ -666,7 +841,7 @@ export class BunWorkerHost implements WorkerInstance {
   ): Promise<void> {
     this.stdioMcp.rejectNewOpens();
     if (this.closed) {
-      await this.stdioMcp.closeAll(1_500);
+      await Promise.all([this.stdioMcp.closeAll(1_500), this.releaseWorkerDb()]);
       return;
     }
     const release = this.deps.hub.presence.replace(this.watches).catch((error) => {
@@ -685,11 +860,13 @@ export class BunWorkerHost implements WorkerInstance {
     const label = this.manifest?.name ?? this.entryPath;
     console.error(`[worker:${label}] thread exited unexpectedly`);
     this.closed = true;
+    void this.releaseWorkerDb();
     this.pendingStdioOpens.clear();
     void this.stdioMcp.closeAll(1_500);
     for (const pending of this.pendingCalls.values()) {
       clearTimeout(pending.timer);
       pending.controller.abort();
+      pending.dbController.abort();
       pending.reject(this.callError(pending, `Worker "${label}" thread exited unexpectedly`));
     }
     this.pendingCalls.clear();
@@ -698,13 +875,38 @@ export class BunWorkerHost implements WorkerInstance {
     });
   }
 
+  private getWorkerDbs(): WorkerDbManager {
+    if (this.deps.workerDbs) return this.deps.workerDbs;
+    if (!this.fallbackWorkerDbs) {
+      this.fallbackWorkerDbs = new WorkerDbManager(":memory:");
+    }
+    return this.fallbackWorkerDbs;
+  }
+
+  private releaseWorkerDb(): Promise<void> {
+    if (this.dbReleasePromise) return this.dbReleasePromise;
+    this.dbReleasePromise = (async () => {
+      if (this.manifest && this.deps.workerDbs) {
+        await this.deps.workerDbs.release(this.manifest.name, this.activationId);
+      }
+      if (this.fallbackWorkerDbs) {
+        const fallback = this.fallbackWorkerDbs;
+        this.fallbackWorkerDbs = null;
+        await fallback.closeAll();
+      }
+    })();
+    return this.dbReleasePromise;
+  }
+
   private close(): void {
     if (!this.closed) {
       this.closed = true;
+      void this.releaseWorkerDb();
       this.pendingStdioOpens.clear();
       for (const pending of this.pendingCalls.values()) {
         clearTimeout(pending.timer);
         pending.controller.abort();
+        pending.dbController.abort();
         pending.reject(this.callError(pending, "Worker shut down"));
       }
       this.pendingCalls.clear();
@@ -715,11 +917,15 @@ export class BunWorkerHost implements WorkerInstance {
 
   private async closeAndWait(stdioBudgetMs = 1_500): Promise<void> {
     this.close();
-    await this.stdioMcp.closeAll(stdioBudgetMs);
+    await Promise.all([this.stdioMcp.closeAll(stdioBudgetMs), this.releaseWorkerDb()]);
   }
 
   private expire(callId: string): void {
-    this.pendingCalls.get(callId)?.controller.abort();
+    const pending = this.pendingCalls.get(callId);
+    if (pending) {
+      pending.controller.abort();
+      pending.dbController.abort();
+    }
     this.pendingCalls.delete(callId);
   }
 
@@ -732,7 +938,7 @@ export class BunWorkerHost implements WorkerInstance {
     if (call.sent) {
       return new BlockedExecutionError(`Check Slack write outcome. ${message}`);
     }
-    if (call.externalEffectStarted) {
+    if (call.externalEffectStarted || call.dbPendingOps > 0) {
       return new BlockedExecutionError(`Check external side effect outcome. ${message}`);
     }
     if (errorCode === "BLOCKED") {
@@ -764,9 +970,11 @@ export class BunWorkerHost implements WorkerInstance {
         reject: rejectCall,
         timer,
         controller: new AbortController(),
+        dbController: new AbortController(),
         background: 0,
         finished: false,
         sent: 0,
+        dbPendingOps: 0,
         externalEffectStarted: false,
         timeoutMs,
         deadlineAt: Date.now() + timeoutMs,

@@ -10,6 +10,12 @@ import type { SlackAccountTransport } from "./slack/client.ts";
 import { SlackHub, type AccountRuntimeStatus } from "./slack/hub.ts";
 import { openDatabase } from "./storage/db.ts";
 import { SlackWorkersRepository } from "./storage/repository.ts";
+import {
+  acquireDatabaseOwnerLock,
+  assertWorkerDbRootDoesNotOverlapWorkersDir,
+  WorkerDbManager,
+  type DbOwnerLock,
+} from "./storage/worker-db.ts";
 import { canonicalizeFsPath } from "./worker-config.ts";
 
 interface ContainerOptions {
@@ -34,22 +40,36 @@ export interface RuntimeStatusSnapshot {
 
 export class SlackWorkersContainer {
   public readonly db: Database;
+  public readonly dbPath: string;
+  public readonly workersDir: string;
   public readonly repo: SlackWorkersRepository;
+  public readonly workerDbs: WorkerDbManager;
   public readonly hub: SlackHub;
   public readonly cron: CronScheduler;
   public readonly timers: TimerScheduler;
   private readonly dispatcher: EventDispatcher;
   public readonly loader: WorkerLoader;
   private readonly eventListeners = new Set<(input: LiveEvent) => void>();
-  private readonly resolvedDbPath: string;
-  private readonly resolvedWorkersDir: string;
+  public readonly resolvedDbPath: string;
+  public readonly resolvedWorkersDir: string;
+  private readonly dbOwnerLock: DbOwnerLock | null;
 
   constructor(private readonly opts: ContainerOptions) {
-    this.db = openDatabase(opts.config.dbPath);
+    this.dbPath = opts.config.dbPath;
+    this.workersDir = opts.config.workersDir;
     this.resolvedDbPath =
       opts.config.dbPath === ":memory:" ? ":memory:" : canonicalizeFsPath(opts.config.dbPath);
     this.resolvedWorkersDir = canonicalizeFsPath(opts.config.workersDir);
+    assertWorkerDbRootDoesNotOverlapWorkersDir(this.resolvedDbPath, this.resolvedWorkersDir);
+    this.dbOwnerLock = acquireDatabaseOwnerLock(this.resolvedDbPath);
+    try {
+      this.db = openDatabase(this.resolvedDbPath);
+    } catch (err) {
+      this.dbOwnerLock?.release();
+      throw err;
+    }
     this.repo = new SlackWorkersRepository(this.db);
+    this.workerDbs = WorkerDbManager.forSystemDbPath(this.resolvedDbPath);
     this.cron = new CronScheduler(this.db);
     this.timers = new TimerScheduler(this.repo);
 
@@ -81,6 +101,7 @@ export class SlackWorkersContainer {
         hub: this.hub,
         repo: this.repo,
         timers: this.timers,
+        workerDbs: this.workerDbs,
         homeDir: opts.config.homeDir,
         getAiConfig: () =>
           opts.config.aiOverridden
@@ -123,12 +144,17 @@ export class SlackWorkersContainer {
   }
 
   async stop(): Promise<void> {
-    this.cron.stop();
-    this.loader.abortAll();
-    await this.timers.stop();
-    await this.loader.stopAll();
-    await this.hub.stopAll();
-    this.db.close();
+    try {
+      this.cron.stop();
+      this.loader.abortAll();
+      await this.timers.stop();
+      await this.loader.stopAll();
+      await this.workerDbs.closeAll();
+      await this.hub.stopAll();
+      this.db.close();
+    } finally {
+      this.dbOwnerLock?.release();
+    }
   }
 }
 

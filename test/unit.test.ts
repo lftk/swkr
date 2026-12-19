@@ -135,6 +135,11 @@ describe("swkr unit tests", () => {
     expect(dts).toContain("ttlMs?: number");
     expect(dts).toContain("timeoutMs?: number");
     expect(dts).toContain("interface SlackClientCountsResponse");
+    expect(dts).toContain("type DbParam =");
+    expect(dts).toContain("interface DbRunResult");
+    expect(dts).toContain("interface DbPreparedStatement");
+    expect(dts).toContain("interface DbBinding");
+    expect(dts).toContain("db: DbBinding;");
     expect(dts).not.toContain("expirationTtl");
     expect(dts).toContain('import("@slack/types").SlackEvent');
     expect(dts).toContain('import("@slack/web-api").Methods');
@@ -218,6 +223,16 @@ describe("swkr unit tests", () => {
     void env.ai.tool<{ k: number }>({ description: "bad4", input: { k: env.ai.schema.string() }, execute: (x) => x.k });
     // @ts-expect-error wrong output generic with AiJsonSchema must be rejected
     void env.ai.tool<{ id: string }, number>({ description: "bad5", input: typedSchema, execute: (x) => x.id.toUpperCase() });
+
+    await env.db.exec("CREATE TABLE IF NOT EXISTS demo (id INTEGER PRIMARY KEY, label TEXT)");
+    const stmt: DbPreparedStatement = env.db.prepare("INSERT INTO demo (label) VALUES (?)").bind("ok");
+    const runRes: DbRunResult = await stmt.run();
+    const batchRes: DbRunResult[] = await env.db.batch([stmt]);
+    const rows = await env.db.prepare("SELECT id, label FROM demo").all<{ id: number; label: string }>();
+    const row = await env.db.prepare("SELECT id, label FROM demo WHERE id = ?").bind(1).first<{ id: number; label: string }>();
+    void [runRes.changes, runRes.lastInsertRowid, batchRes, rows, row?.label];
+    // @ts-expect-error invalid DbParam must be rejected
+    env.db.prepare("SELECT ?").bind({ invalid: true });
   },
 } satisfies SlackWorker;
 `,

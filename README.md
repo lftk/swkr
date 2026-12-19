@@ -90,6 +90,7 @@ For scheduled work, add `"triggers": { "crons": ["0 8 * * 1-5", "@daily"] }` and
 - **Slack** — Call typed methods on `env.slack` (including `env.slack.client.counts()` for unread counts) or use `apiCall(method, params)`. Calls default to the event account. For multi-account writes outside events, set `defaultAccount` or select `env.slack.account("work")`. Use `listAccounts()` to inspect connections.
 - **Presence** — Call `env.slack.watchPresence("U123")` in `init` to subscribe on each activation. Use `unwatchPresence` and `listWatchedPresence` to manage this instance’s watches. All active Slack handlers receive presence events.
 - **KV** — Store JSON with `env.kv.set(key, value, { ttlMs: 60000 })`. Omit `ttlMs` for no expiry. Use `get<T>(key)`, `delete(key)` and `list(prefix)` within the Worker’s namespace. Include `ctx.accountId` in keys to separate accounts.
+- **Database** — Each Worker gets an isolated SQLite database at `env.db` (stored lazily at `$SWKR_HOME/data/worker-dbs/<name>/db.sqlite` with WAL, `busy_timeout = 5000`, `foreign_keys = ON`, and `ATTACH DATABASE` disabled). Use `exec(sql)` for schema DDL, `prepare(sql).bind(...).all<T>() / first<T>() / run()` for parameterized queries, and `batch(statements)` for atomic transactions. `swkr uninstall --purge` removes the database files (`-wal` and `-shm` included).
 - **Timers** — `env.timers.set("remind", { delayMs: 60000, payload: { channel } })` creates or replaces a timer. Use `fireAt` for an absolute Unix millisecond deadline. Manage pending timers with `cancel(key)` and `list(prefix)`.
 - **Settings and logs** — `env.workerName` identifies the Worker. Secrets override project variables in `env.vars`. Use `env.log.info`, `warn`, `error` or `console.log`. Keep credentials and sensitive messages out of logs.
 - **AI** — Run multi-step agents via `env.ai.run(...)` and define typed custom tools with `env.ai.tool({ description, input, execute })` (backed by Vercel AI SDK, `@ai-sdk/mcp`, Zod, Ajv, and `@4meta5/skill-loader`). Configure defaults under `ai` in `~/.swkr/config.json` or `swkr.jsonc` (`anthropic`, `chatgpt`, `openai`, `google`, `openai-compatible`, named provider profiles, `skills`, and `mcpServers`). `slackTools`, `mcpServers`, and `skills` default to `false` per call and can be enabled as needed (for example `slackTools: true`, `skills: { pin: ["my-skill"] }`, or `mcpServers: ["docs"]`). Project-local skills are snapshotted into `meta.json` at `swkr install` time. Custom tools and MCP write tools are serialized with Host side-effect guards.
@@ -138,7 +139,7 @@ To import a Slack account, open [Slack in your browser](https://app.slack.com/cl
 
 You can also pipe the request into `swkr auth import --account work`. Each alias identifies one team and user. Restart the daemon after credential changes.
 
-`swkr dev` watches the source and uses the running daemon’s Slack connections and secrets. Its KV, timers, logs and presence watches live in memory. Stop it with Ctrl+C before installing the Worker to avoid running two copies.
+`swkr dev` watches the source and uses the running daemon’s Slack connections and secrets. Its KV, database (`env.db`), timers, logs and presence watches live in memory. Stop it with Ctrl+C before installing the Worker to avoid running two copies.
 
 ```sh
 swkr secret put API_KEY
@@ -170,7 +171,7 @@ Secret changes take effect at startup or reload. After a batch of changes, run `
 | `swkr status [--verbose] [--json]` | Inspect connections, Worker states and schedules. Use `--verbose` for individual pending timers. |
 | `swkr logs [worker] [--limit N] [-f]` | Inspect or follow Worker logs including terminal handler failures. |
 | `swkr secret put <key>`, `list`, `delete <key>` | Supply `--worker <name>` outside a named project. Reload after changes. |
-| `swkr uninstall [name] [--purge]` | Unload the Worker and release its watches. Delete the installed files, timers, cron state and pause state. Add `--purge` to also delete KV, secrets and logs. |
+| `swkr uninstall [name] [--purge]` | Unload the Worker and release its watches. Delete the installed files, timers, cron state and pause state. Add `--purge` to also delete KV, database, secrets and logs. |
 
 ## Examples and development
 

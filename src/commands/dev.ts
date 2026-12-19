@@ -12,6 +12,7 @@ import { PresenceSubscriptions } from "../slack/presence.ts";
 import { classifySlackMethod, getBlockedMethodReason } from "../slack/method-policy.ts";
 import { openDatabase } from "../storage/db.ts";
 import { SlackWorkersRepository } from "../storage/repository.ts";
+import { WorkerDbManager } from "../storage/worker-db.ts";
 import { refreshAmbientDts } from "./types.ts";
 
 const DEV_ACCOUNT_REFRESH_MS = 10_000;
@@ -110,6 +111,7 @@ export async function runDevSession(baseConfig: SwkrConfig, targetDir: string): 
   const sessionId = `dev-${crypto.randomUUID()}`;
   const db = openDatabase(":memory:");
   const repo = new SlackWorkersRepository(db);
+  const workerDbs = WorkerDbManager.forSystemDbPath(":memory:");
   const cron = new CronScheduler(db);
   const timers = new TimerScheduler(repo);
   const proxy = new DaemonSlackProxy(ipc, accounts);
@@ -119,6 +121,7 @@ export async function runDevSession(baseConfig: SwkrConfig, targetDir: string): 
       hub: proxy,
       repo,
       timers,
+      workerDbs,
       homeDir: baseConfig.homeDir,
       getAiConfig: () =>
         baseConfig.aiOverridden
@@ -148,6 +151,7 @@ export async function runDevSession(baseConfig: SwkrConfig, targetDir: string): 
     cron.stop();
     await timers.stop();
     await loader.stopAll();
+    await workerDbs.closeAll();
     await ipc.clearDevPresence(sessionId);
     db.close();
   };

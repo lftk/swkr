@@ -8,6 +8,10 @@ import {
   extractManifest,
   type AiBinding,
   type AiToolDefinition,
+  type DbBinding,
+  type DbParam,
+  type DbPreparedStatement,
+  type DbRunResult,
   type SlackAccountClient,
   type SlackBinding,
   type SlackExecutionContext,
@@ -16,6 +20,7 @@ import {
   type SlackWorkerEnv,
 } from "../sdk/index.ts";
 import type {
+  DbBatchStatement,
   EnvRpcMap,
   EnvRpcMethod,
   HostToWorkerMessage,
@@ -384,6 +389,116 @@ function createSlackBinding(): SlackBinding {
   }) as unknown as SlackBinding;
 }
 
+const MIN_SQLITE_INT64 = -(1n << 63n);
+const MAX_SQLITE_INT64 = (1n << 63n) - 1n;
+
+function validateDbParams(params: readonly unknown[]): void {
+  for (let i = 0; i < params.length; i++) {
+    const value = params[i];
+    if (
+      value === null ||
+      typeof value === "string" ||
+      typeof value === "boolean" ||
+      value instanceof Uint8Array
+    ) {
+      continue;
+    }
+    if (typeof value === "number") {
+      if (!Number.isFinite(value)) {
+        throw new TypeError(
+          `Invalid DB parameter at index ${i}: non-finite number (${String(value)}) is not supported`,
+        );
+      }
+      continue;
+    }
+    if (typeof value === "bigint") {
+      if (value < MIN_SQLITE_INT64 || value > MAX_SQLITE_INT64) {
+        throw new RangeError(
+          `Invalid DB parameter at index ${i}: bigint ${value} exceeds signed 64-bit SQLite integer range`,
+        );
+      }
+      continue;
+    }
+    throw new TypeError(
+      `Invalid DB parameter at index ${i}: expected string, number, bigint, boolean, null, or Uint8Array`,
+    );
+  }
+}
+
+function createDbBinding(): DbBinding {
+  const statementData = new WeakMap<DbPreparedStatement, DbBatchStatement>();
+
+  const makeStatement = (sql: string, params: DbParam[]): DbPreparedStatement => {
+    if (typeof sql !== "string") {
+      throw new TypeError("SQL query must be a string");
+    }
+    const stmt: DbPreparedStatement = {
+      bind(...values: DbParam[]): DbPreparedStatement {
+        return makeStatement(sql, [...values]);
+      },
+      all<T = Record<string, unknown>>(): Promise<T[]> {
+        try {
+          validateDbParams(params);
+        } catch (err) {
+          return Promise.reject(err);
+        }
+        return callHost("db.all", [sql, params]) as Promise<T[]>;
+      },
+      first<T = Record<string, unknown>>(): Promise<T | null> {
+        try {
+          validateDbParams(params);
+        } catch (err) {
+          return Promise.reject(err);
+        }
+        return callHost("db.first", [sql, params]) as Promise<T | null>;
+      },
+      run(): Promise<DbRunResult> {
+        try {
+          validateDbParams(params);
+        } catch (err) {
+          return Promise.reject(err);
+        }
+        return callHost("db.run", [sql, params]);
+      },
+    };
+    statementData.set(stmt, { sql, params });
+    return stmt;
+  };
+
+  return {
+    exec(sql: string): Promise<void> {
+      if (typeof sql !== "string") {
+        return Promise.reject(new TypeError("SQL query must be a string"));
+      }
+      return callHost("db.exec", [sql]);
+    },
+    prepare(sql: string): DbPreparedStatement {
+      return makeStatement(sql, []);
+    },
+    batch(statements: DbPreparedStatement[]): Promise<DbRunResult[]> {
+      if (!Array.isArray(statements)) {
+        return Promise.reject(
+          new TypeError("env.db.batch() expects an array of prepared statements"),
+        );
+      }
+      const serialized: DbBatchStatement[] = [];
+      try {
+        for (let i = 0; i < statements.length; i++) {
+          const entry = statementData.get(statements[i]!);
+          if (!entry) {
+            throw new TypeError(`Invalid prepared statement at batch index ${i}`);
+          }
+          validateDbParams(entry.params);
+          serialized.push(entry);
+        }
+      } catch (err) {
+        return Promise.reject(err);
+      }
+      return callHost("db.batch", [serialized]);
+    },
+  };
+}
+
 function createEnvProxy(workerName: string): SlackWorkerEnv {
   const slack = createSlackBinding();
   return {
@@ -399,6 +514,7 @@ function createEnvProxy(workerName: string): SlackWorkerEnv {
       delete: (key) => callHost("kv.delete", [key]),
       list: (prefix) => callHost("kv.list", [prefix]),
     },
+    db: createDbBinding(),
     timers: {
       set: (key, opts) => callHost("timers.set", [key, opts]),
       cancel: (key) => callHost("timers.cancel", [key]),

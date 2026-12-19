@@ -10,9 +10,11 @@ import {
   unlinkSync,
   writeFileSync,
 } from "node:fs";
+import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { buildProjectSkillsSnapshot } from "../ai/skill-snapshot.ts";
+import { detectsWorkerDbBindingUsage } from "./db-capability.ts";
 import {
   extractManifest,
   isValidWorkerName,
@@ -128,13 +130,19 @@ export interface PreparedInstallPlan {
   config?: SlackWorkerConfig;
   sourceProject: boolean;
   effectiveConfig: SlackWorkerConfig;
+  bundleCode: string;
+  manifest: WorkerManifest;
   bundledSkills?: Awaited<ReturnType<typeof buildProjectSkillsSnapshot>>;
   requiresAiCapability: boolean;
+  requiresDbCapability: boolean;
 }
 
 export async function prepareInstallPlan(
   sourcePath: string,
-  opts: { nameOverride?: string } = {},
+  opts: {
+    nameOverride?: string;
+    onBeforeEvaluate?: (ctx: { requiresAiCapability: boolean }) => void;
+  } = {},
 ): Promise<PreparedInstallPlan> {
   const { sourceDir, entryFile, suggestedName, config, sourceProject } =
     resolveInstallSource(sourcePath);
@@ -151,6 +159,16 @@ export async function prepareInstallPlan(
     (msg) => console.warn(`[swkr] ${msg}`),
   );
   const requiresAiCapability = effectiveConfig.ai !== undefined || bundledSkills !== undefined;
+  opts.onBeforeEvaluate?.({ requiresAiCapability });
+
+  const bundleCode = await bundleWorkerEntry(entryFile);
+  const { manifest, worker } = await validateWorkerBundle(bundleCode, {
+    stagingDir: tmpdir(),
+    entryFile,
+    suggestedName,
+    config: effectiveConfig,
+  });
+  const requiresDbCapability = detectsWorkerDbBindingUsage(worker, bundleCode);
 
   return {
     sourceDir,
@@ -159,8 +177,11 @@ export async function prepareInstallPlan(
     config,
     sourceProject,
     effectiveConfig,
+    bundleCode,
+    manifest,
     bundledSkills,
     requiresAiCapability,
+    requiresDbCapability,
   };
 }
 
@@ -186,17 +207,18 @@ export async function installWorker(
   opts: { nameOverride?: string; prepared?: PreparedInstallPlan } = {},
 ): Promise<InstallResult> {
   const plan = opts.prepared ?? (await prepareInstallPlan(sourcePath, opts));
-  const { sourceDir, entryFile, suggestedName, config, sourceProject, effectiveConfig, bundledSkills } =
-    plan;
-  const bundleCode = await bundleWorkerEntry(entryFile);
+  const {
+    sourceDir,
+    entryFile,
+    config,
+    sourceProject,
+    effectiveConfig,
+    bundleCode,
+    manifest,
+    bundledSkills,
+  } = plan;
 
   mkdirSync(workersDir, { recursive: true, mode: 0o700 });
-  const manifest = await validateWorkerBundle(bundleCode, {
-    workersDir,
-    entryFile,
-    suggestedName,
-    config: effectiveConfig,
-  });
   effectiveConfig.name = manifest.name;
 
   effectiveConfig.main = "main.js";
@@ -325,6 +347,55 @@ export function listInstalledWorkers(
   return results;
 }
 
+function effectiveEntryWorkerName(entryPath: string): string | null {
+  try {
+    const project = findWorkerProject(entryPath);
+    return (
+      project.config?.name ??
+      sanitizeWorkerName(
+        suggestWorkerName(entryPath, project.projectDir, project.config !== undefined),
+      )
+    );
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Returns true if `workersDir` contains any discoverable Worker (direct root project, installed
+ * bundle, source project, or standalone `.ts`/`.js` script) whose effective runtime name matches
+ * `workerName`, mirroring `WorkerLoader`'s discovery rules.
+ */
+export function hasDiscoverableWorker(workersDir: string, workerName: string): boolean {
+  const absDir = resolve(workersDir);
+  if (!existsSync(absDir)) return false;
+
+  // Match `discoverWorkerEntries`: a direct root entry takes precedence over subdirectories.
+  const direct = resolveWorkerEntry(absDir, { preferBundle: true });
+  if (direct) {
+    return effectiveEntryWorkerName(direct) === workerName;
+  }
+
+  for (const entry of listInstalledWorkers(absDir, () => {})) {
+    if (entry.meta) {
+      if (
+        entry.name === workerName ||
+        entry.meta.name === workerName ||
+        entry.meta.config?.name === workerName
+      ) {
+        return true;
+      }
+    }
+    const effectiveName = effectiveEntryWorkerName(entry.entryPath);
+    if (effectiveName !== null) {
+      if (effectiveName === workerName) return true;
+    } else if (entry.name === workerName) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function resolveInstallSource(sourcePath: string) {
   const absSource = resolve(sourcePath);
   if (!existsSync(absSource)) {
@@ -366,13 +437,13 @@ async function bundleWorkerEntry(entryFile: string): Promise<string> {
 async function validateWorkerBundle(
   bundleCode: string,
   params: {
-    workersDir: string;
+    stagingDir: string;
     entryFile: string;
     suggestedName: string;
     config: SlackWorkerConfig;
   },
-): Promise<WorkerManifest> {
-  const validatePath = join(params.workersDir, `.validate-${crypto.randomUUID()}.mjs`);
+): Promise<{ manifest: WorkerManifest; worker: SlackWorker }> {
+  const validatePath = join(params.stagingDir, `.swkr-validate-${crypto.randomUUID()}.mjs`);
   writeFileSync(validatePath, bundleCode, { flag: "wx", mode: 0o600 });
   try {
     const mod = await import(`${pathToFileURL(validatePath).href}?t=${Date.now()}`);
@@ -387,7 +458,7 @@ async function validateWorkerBundle(
     for (const cronExpr of manifest.scheduledCrons) {
       parseCronExpression(cronExpr);
     }
-    return manifest;
+    return { manifest, worker };
   } finally {
     rmSync(validatePath, { force: true });
   }

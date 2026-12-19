@@ -6,13 +6,16 @@ import { dirname } from "node:path";
 import * as v from "valibot";
 import type { SlackWorkersContainer } from "../container.ts";
 import { isBlockedExecutionError, isSlackRateLimitError } from "../slack/errors.ts";
+import { canonicalizeFsPath } from "../worker-config.ts";
 import { DaemonIpcClient } from "./ipc-client.ts";
 import {
   DevPresenceClearSchema,
   DevPresenceSyncSchema,
   DevSlackCallSchema,
+  PurgeWorkerDbSchema,
   ReloadWorkerSchema,
   type DaemonHealthResponse,
+  type DaemonPurgeDbResponse,
   type DaemonReloadResponse,
   type DaemonState,
   type DaemonStatusResponse,
@@ -98,6 +101,43 @@ function createDaemonIpcApp(ctx: {
         return c.json(body);
       } catch (err) {
         return c.text(String(err), 409);
+      }
+    })
+    .post("/workers/purge-db", vJson(PurgeWorkerDbSchema), async (c) => {
+      try {
+        const { name, expectedPid, expectedDbPath, expectedWorkersDir } = c.req.valid("json");
+        if (expectedPid !== undefined && expectedPid !== process.pid) {
+          return c.text(
+            `Daemon PID mismatch (expected pid=${expectedPid}, got pid=${process.pid}); refusing to purge.`,
+            409,
+          );
+        }
+        if (
+          expectedDbPath !== undefined &&
+          canonicalizeFsPath(expectedDbPath) !== opts.container.resolvedDbPath
+        ) {
+          return c.text(
+            `Daemon dbPath mismatch (expected ${expectedDbPath}, got ${opts.container.resolvedDbPath}); refusing to purge.`,
+            409,
+          );
+        }
+        if (
+          expectedWorkersDir !== undefined &&
+          canonicalizeFsPath(expectedWorkersDir) !== opts.container.resolvedWorkersDir
+        ) {
+          return c.text(
+            `Daemon workersDir mismatch (expected ${expectedWorkersDir}, got ${opts.container.resolvedWorkersDir}); refusing to purge.`,
+            409,
+          );
+        }
+        const purged = await opts.container.loader.purgeWorkerDatabase(
+          name,
+          opts.container.resolvedDbPath,
+        );
+        const body: DaemonPurgeDbResponse = { ok: true, purged };
+        return c.json(body);
+      } catch (err) {
+        return c.text(err instanceof Error ? err.message : String(err), 409);
       }
     })
     .get("/logs", (c) => {

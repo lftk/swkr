@@ -25,6 +25,11 @@ export interface DaemonReloadResponse {
   reloaded: string[];
 }
 
+export interface DaemonPurgeDbResponse {
+  ok: true;
+  purged: boolean;
+}
+
 export type WriteOutcome = "not_sent" | "unknown" | "confirmed" | "rejected";
 
 export type DevSlackCallResponse =
@@ -44,6 +49,13 @@ export type DevSlackCallResponse =
 export const ReloadWorkerSchema = v.object({
   name: v.optional(v.string()),
   force: v.optional(v.boolean()),
+});
+
+export const PurgeWorkerDbSchema = v.object({
+  name: v.pipe(v.string(), v.nonEmpty()),
+  expectedPid: v.optional(v.number()),
+  expectedDbPath: v.optional(v.string()),
+  expectedWorkersDir: v.optional(v.string()),
 });
 
 export const DevSlackCallSchema = v.object({
