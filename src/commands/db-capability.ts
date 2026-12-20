@@ -47,6 +47,7 @@ const HANDLER_ENV_PARAM_INDEX: ReadonlyArray<[keyof SlackWorker, number]> = [
   ["slack", 1],
   ["timer", 1],
   ["scheduled", 1],
+  ["fetch", 1],
 ];
 
 const UNICODE_ID_START = /\p{ID_Start}/u;

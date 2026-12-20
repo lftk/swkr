@@ -204,7 +204,11 @@ function assertInstalledMcpConfigSafe(config: SlackWorkerConfig): void {
 export async function installWorker(
   sourcePath: string,
   workersDir: string,
-  opts: { nameOverride?: string; prepared?: PreparedInstallPlan } = {},
+  opts: {
+    nameOverride?: string;
+    prepared?: PreparedInstallPlan;
+    beforePublish?: (manifest: WorkerManifest) => void;
+  } = {},
 ): Promise<InstallResult> {
   const plan = opts.prepared ?? (await prepareInstallPlan(sourcePath, opts));
   const {
@@ -219,6 +223,7 @@ export async function installWorker(
   } = plan;
 
   mkdirSync(workersDir, { recursive: true, mode: 0o700 });
+  opts.beforePublish?.(manifest);
   effectiveConfig.name = manifest.name;
 
   effectiveConfig.main = "main.js";
@@ -236,6 +241,7 @@ export async function installWorker(
     entryFile,
     installedAt: new Date().toISOString(),
     scheduledCrons: manifest.scheduledCrons,
+    hasFetch: manifest.hasFetch,
     sizeBytes,
     bundleSha256,
     ...(bundledSkills ? { bundledSkills } : {}),
@@ -420,6 +426,9 @@ async function bundleWorkerEntry(entryFile: string): Promise<string> {
     format: "esm",
     minify: false,
     sourcemap: "inline",
+    loader: {
+      ".html": "text",
+    },
   });
 
   if (!buildResult.success) {

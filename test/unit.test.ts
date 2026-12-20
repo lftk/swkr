@@ -85,6 +85,16 @@ describe("swkr unit tests", () => {
       args: ["./main.ts"],
       flags: new Map(),
     });
+    expect(parseCommand(["dev", "./main.ts", "--port", "8788"])).toEqual({
+      name: "dev",
+      args: ["./main.ts"],
+      flags: new Map([["--port", "8788"]]),
+    });
+    expect(parseCommand(["dev", "--port=0"])).toEqual({
+      name: "dev",
+      args: [],
+      flags: new Map([["--port", "0"]]),
+    });
     for (const args of [
       ["deploy"],
       ["remove"],
@@ -103,6 +113,9 @@ describe("swkr unit tests", () => {
       ["dev", "--offline"],
       ["dev", "--offline", "-"],
       ["dev", "./worker", "--offline=events.json"],
+      ["dev", "--port", "-1"],
+      ["dev", "--port", "70000"],
+      ["dev", "--port=abc"],
       ["results", "w"],
       ["rollback", "w"],
       ["timers", "list", "--blocked"],
@@ -132,6 +145,8 @@ describe("swkr unit tests", () => {
     expect(dts).not.toContain("invalid-key");
     expect(dts).not.toContain("WorkerManifest");
     expect(dts).toContain("interface SlackWorker");
+    expect(dts).toContain("fetch?(");
+    expect(dts).toContain('declare module "*.html"');
     expect(dts).toContain("ttlMs?: number");
     expect(dts).toContain("timeoutMs?: number");
     expect(dts).toContain("interface SlackClientCountsResponse");

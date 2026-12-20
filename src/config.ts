@@ -14,25 +14,49 @@ import type { AiWorkerConfig } from "./sdk/index.ts";
 import type { SlackCredentials } from "./slack/index.ts";
 import { AiConfigSchema } from "./worker-config.ts";
 
+export const DEFAULT_HTTP_HOST = "127.0.0.1" as const;
+export const DEFAULT_HTTP_PORT = 8787;
+
+export interface SwkrHttpConfig {
+  enabled: boolean;
+  hostname: typeof DEFAULT_HTTP_HOST;
+  port: number;
+}
+
 export interface SwkrConfig {
   homeDir: string;
   workersDir: string;
   dbPath: string;
   credentialsPath: string;
   socketPath: string;
+  http: SwkrHttpConfig;
   ai?: AiWorkerConfig;
   aiConfigError?: string;
   /** True only when `ai` was supplied programmatically via overrides (not loaded from disk). */
   aiOverridden?: boolean;
 }
 
+export type SwkrConfigOverrides = Omit<Partial<SwkrConfig>, "http"> & {
+  http?: Partial<SwkrHttpConfig> | false;
+};
+
 interface RawConfigFile {
   workersDir?: string;
   dbPath?: string;
   credentialsPath?: string;
   socketPath?: string;
+  http?: unknown;
   ai?: unknown;
 }
+
+const HttpPortSchema = v.pipe(v.number(), v.safeInteger(), v.minValue(0), v.maxValue(65535));
+const HttpConfigSchema = v.union([
+  v.literal(false),
+  v.strictObject({
+    enabled: v.optional(v.boolean()),
+    port: v.optional(HttpPortSchema),
+  }),
+]);
 
 interface CredentialsFile {
   accounts: SlackCredentials[];
@@ -88,7 +112,93 @@ export function loadGlobalAiConfig(homeDir: string): {
   }
 }
 
-export function loadConfig(overrides?: Partial<SwkrConfig>): SwkrConfig {
+function parseFileHttpConfig(
+  rawHttp: unknown,
+  configPath: string,
+): { enabled?: boolean; port?: number } {
+  if (rawHttp === undefined) return {};
+  const result = v.safeParse(HttpConfigSchema, rawHttp);
+  if (!result.success) {
+    const issue = result.issues[0]!;
+    const field = v.getDotPath(issue);
+    const label = field ? `http.${field}` : "http";
+    throw new Error(`${configPath}: invalid ${label}: ${issue.message}`);
+  }
+  if (result.output === false) {
+    return { enabled: false };
+  }
+  return result.output;
+}
+
+function parseEnvHttpConfig(): { enabled?: boolean; port?: number } {
+  const out: { enabled?: boolean; port?: number } = {};
+  const rawEnabled = process.env.SWKR_HTTP;
+  if (rawEnabled !== undefined && rawEnabled.trim() !== "") {
+    const norm = rawEnabled.trim().toLowerCase();
+    if (norm === "0" || norm === "false" || norm === "off" || norm === "disabled") {
+      out.enabled = false;
+    } else if (norm === "1" || norm === "true" || norm === "on" || norm === "enabled") {
+      out.enabled = true;
+    } else {
+      throw new Error(
+        `Invalid SWKR_HTTP value "${rawEnabled}". Use true/false, 1/0, or on/off.`,
+      );
+    }
+  }
+  const rawPort = process.env.SWKR_HTTP_PORT;
+  if (rawPort !== undefined && rawPort.trim() !== "") {
+    const norm = rawPort.trim().toLowerCase();
+    if (norm === "off" || norm === "false" || norm === "disabled") {
+      out.enabled = false;
+    } else if (/^\d+$/.test(norm)) {
+      const parsed = Number(norm);
+      if (!Number.isSafeInteger(parsed) || parsed < 0 || parsed > 65535) {
+        throw new Error(
+          `Invalid SWKR_HTTP_PORT value "${rawPort}". Expected an integer between 0 and 65535.`,
+        );
+      }
+      out.port = parsed;
+    } else {
+      throw new Error(
+        `Invalid SWKR_HTTP_PORT value "${rawPort}". Expected an integer between 0 and 65535.`,
+      );
+    }
+  }
+  return out;
+}
+
+function resolveHttpConfig(
+  overrideHttp: Partial<SwkrHttpConfig> | false | undefined,
+  fileHttp: unknown,
+  configPath: string,
+): SwkrHttpConfig {
+  const fromFile = parseFileHttpConfig(fileHttp, configPath);
+  const fromEnv = parseEnvHttpConfig();
+  const fromOverride =
+    overrideHttp === false ? { enabled: false } : (overrideHttp ?? {});
+
+  const enabled = fromOverride.enabled ?? fromEnv.enabled ?? fromFile.enabled ?? true;
+  const port = fromOverride.port ?? fromEnv.port ?? fromFile.port ?? DEFAULT_HTTP_PORT;
+  if (!Number.isSafeInteger(port) || port < 0 || port > 65535) {
+    throw new Error(`Invalid HTTP port ${String(port)}. Expected an integer between 0 and 65535.`);
+  }
+  if (
+    overrideHttp !== false &&
+    overrideHttp?.hostname !== undefined &&
+    overrideHttp.hostname !== DEFAULT_HTTP_HOST
+  ) {
+    throw new Error(
+      `Invalid HTTP hostname "${overrideHttp.hostname}". Only loopback "${DEFAULT_HTTP_HOST}" is permitted.`,
+    );
+  }
+  return {
+    enabled,
+    hostname: DEFAULT_HTTP_HOST,
+    port,
+  };
+}
+
+export function loadConfig(overrides?: SwkrConfigOverrides): SwkrConfig {
   const homeDir = resolve(overrides?.homeDir ?? getDefaultHomeDir());
   const configPath = join(homeDir, "config.json");
 
@@ -125,6 +235,7 @@ export function loadConfig(overrides?: Partial<SwkrConfig>): SwkrConfig {
       homeDir,
       join(homeDir, "run", "swkr.sock"),
     ),
+    http: resolveHttpConfig(overrides?.http, fileConfig.http, configPath),
     ...(overrides?.ai !== undefined
       ? { ai: overrides.ai, aiOverridden: true }
       : aiResult.ai !== undefined

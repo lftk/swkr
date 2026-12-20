@@ -22,6 +22,9 @@ function worker(
     dispatchEvent,
     async dispatchTimer() {},
     async dispatchCron() {},
+    async dispatchFetch() {
+      return new Response("ok");
+    },
     async shutdown() {},
   };
 }
@@ -37,7 +40,7 @@ test("manifest validates Worker methods and requires scheduled and cron triggers
     triggers: { crons: ["@daily", "@daily"] },
   };
   const manifest = extractManifest(
-    { slack() {}, init() {}, scheduled() {}, timer() {}, shutdown() {} },
+    { slack() {}, init() {}, scheduled() {}, timer() {}, fetch() { return new Response("ok"); }, shutdown() {} },
     config,
   );
   expect(manifest).toEqual({
@@ -49,6 +52,7 @@ test("manifest validates Worker methods and requires scheduled and cron triggers
     hasInit: true,
     hasSlack: true,
     hasTimer: true,
+    hasFetch: true,
   });
   expect(extractManifest({}, { name: "slow", timeoutMs: 180_000 }).timeoutMs).toBe(180_000);
   expect(extractManifest({}, undefined, { fallbackName: "single" }).name).toBe("single");

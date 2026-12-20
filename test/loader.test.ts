@@ -135,7 +135,7 @@ describe("Worker loading, configuration and hot reload", () => {
         socketPath: "./run/swkr.sock",
       }),
     );
-    const loadedRel = loadConfig({ homeDir: root });
+    const loadedRel = loadConfig({ homeDir: root, http: { port: 0 } });
     expect(loadedRel.dbPath).toBe(resolve(dbA));
     expect(loadedRel.workersDir).toBe(resolve(workersA));
     expect(loadedRel.socketPath).toBe(resolve(socketPath));

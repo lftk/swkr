@@ -2,7 +2,7 @@ import { version } from "../../package.json";
 
 // Inlined at compile time. A running daemon keeps its original identity after an upgrade.
 declare const SWKR_BUILD_ID: string;
-export const DAEMON_CAPABILITIES = ["ai-v1", "db-v1"] as const;
+export const DAEMON_CAPABILITIES = ["ai-v1", "db-v1", "fetch-v1"] as const;
 
 export const runtimeVersion = {
   version,

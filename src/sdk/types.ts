@@ -653,7 +653,7 @@ export interface SlackWorkerConfig {
     crons?: string[];
   };
   retry?: RetryPolicy;
-  /** Handler timeout in milliseconds for `slack`, `timer`, and `scheduled` calls (default 60000). */
+  /** Handler timeout in milliseconds for `slack`, `timer`, `scheduled`, and `fetch` calls (default 60000). */
   timeoutMs?: number;
   /** Optional AI provider, skill, and MCP server configuration for `env.ai`. */
   ai?: AiWorkerConfig;
@@ -682,6 +682,11 @@ export interface SlackWorker<Extra extends { type: string } = never> {
     env: SlackWorkerEnv,
     ctx: SlackExecutionContext,
   ): Promise<void> | void;
+  fetch?(
+    request: Request,
+    env: SlackWorkerEnv,
+    ctx: SlackExecutionContext,
+  ): Promise<Response> | Response;
   init?(env: SlackWorkerEnv, ctx: SlackExecutionContext): Promise<void> | void;
   shutdown?(env: SlackWorkerEnv, ctx: WorkerShutdownContext): Promise<void> | void;
 }

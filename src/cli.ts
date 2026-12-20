@@ -76,7 +76,9 @@ async function main(): Promise<void> {
     case "new":
       return handleNew(command);
     case "dev":
-      return runDevSession(loadConfig(), resolve(command.args[0] ?? process.cwd()));
+      return runDevSession(loadConfig(), resolve(command.args[0] ?? process.cwd()), {
+        port: flags.has("--port") ? Number(flags.get("--port")) : undefined,
+      });
     case "install":
       return handleInstall(command);
     case "disable":
@@ -176,6 +178,13 @@ async function handleInstall({ args, flags }: CommandArgs): Promise<void> {
   const res = await installWorker(sourceArg, config.workersDir, {
     nameOverride: flags.get("--name"),
     prepared,
+    beforePublish(manifest) {
+      if (before && !(before.capabilities ?? []).includes("fetch-v1") && manifest.hasFetch) {
+        throw new Error(
+          `Running daemon (pid=${before.pid}) does not support HTTP fetch Workers (missing capability "fetch-v1"). Run "swkr restart" before installing.`,
+        );
+      }
+    },
   });
   const health = await ipc.health(true);
   if (health?.pid !== before?.pid) checkDaemonVersion(health);
@@ -206,6 +215,9 @@ function printInstallSuccess(res: InstallResult): void {
   const kb = (res.sizeBytes / 1024).toFixed(1);
   console.log(`Installed Worker "${res.workerName}" (${kb} KB) -> ${res.bundlePath}`);
   console.log("  slack:       " + res.manifest.hasSlack);
+  if (res.manifest.hasFetch) {
+    console.log("  fetch:       true");
+  }
   console.log(
     "  write as:    " +
       (res.manifest.defaultAccount ?? "event account / explicit account if multiple"),

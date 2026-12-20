@@ -3,6 +3,7 @@ import type { Database } from "bun:sqlite";
 import { loadGlobalAiConfig, type SwkrConfig } from "./config.ts";
 import { CronScheduler } from "./runtime/cron.ts";
 import { EventDispatcher } from "./runtime/dispatcher.ts";
+import { WorkerHttpServer, type RuntimeHttpStatus } from "./runtime/http-server.ts";
 import { TimerScheduler } from "./runtime/timers.ts";
 import type { WorkerRuntimeDeps } from "./runtime/worker-host.ts";
 import { WorkerLoader } from "./runtime/worker-loader.ts";
@@ -28,12 +29,15 @@ interface LoadedWorkerStatus {
   name: string;
   entryPath: string;
   scheduledCrons: string[];
+  hasFetch: boolean;
+  alive?: boolean;
 }
 
 export interface RuntimeStatusSnapshot {
   homeDir: string;
   dbPath: string;
   workersDir: string;
+  http: RuntimeHttpStatus | null;
   accounts: AccountRuntimeStatus[];
   workers: LoadedWorkerStatus[];
 }
@@ -47,12 +51,14 @@ export class SlackWorkersContainer {
   public readonly hub: SlackHub;
   public readonly cron: CronScheduler;
   public readonly timers: TimerScheduler;
+  public readonly http: WorkerHttpServer | null;
   private readonly dispatcher: EventDispatcher;
   public readonly loader: WorkerLoader;
   private readonly eventListeners = new Set<(input: LiveEvent) => void>();
   public readonly resolvedDbPath: string;
   public readonly resolvedWorkersDir: string;
   private readonly dbOwnerLock: DbOwnerLock | null;
+  private dbClosed = false;
 
   constructor(private readonly opts: ContainerOptions) {
     this.dbPath = opts.config.dbPath;
@@ -91,6 +97,9 @@ export class SlackWorkersContainer {
       },
     });
     this.dispatcher = new EventDispatcher(this.repo);
+    this.http = opts.config.http.enabled
+      ? new WorkerHttpServer({ port: opts.config.http.port, mode: "daemon" })
+      : null;
 
     for (const client of opts.clients) {
       this.hub.registerAccount(client);
@@ -110,6 +119,7 @@ export class SlackWorkersContainer {
       },
       this.dispatcher,
       this.cron,
+      this.http,
     );
   }
 
@@ -118,11 +128,14 @@ export class SlackWorkersContainer {
       homeDir: this.opts.config.homeDir,
       dbPath: this.resolvedDbPath,
       workersDir: this.resolvedWorkersDir,
+      http: this.http?.info ?? null,
       accounts: this.hub.listAccounts(),
-      workers: this.loader.listWorkers().map(({ manifest, entryPath }) => ({
-        name: manifest.name,
-        entryPath,
-        scheduledCrons: manifest.scheduledCrons,
+      workers: this.loader.listWorkers().map((w) => ({
+        name: w.manifest.name,
+        entryPath: w.entryPath,
+        scheduledCrons: w.manifest.scheduledCrons,
+        hasFetch: w.manifest.hasFetch,
+        alive: !w.isClosed,
       })),
     };
   }
@@ -133,25 +146,43 @@ export class SlackWorkersContainer {
   }
 
   async start(): Promise<void> {
-    await this.loader.loadDirectory(this.opts.config.workersDir, {
-      watch: this.opts.watchWorkers,
-      onInstalledWorkerError: (entry, error) =>
-        console.error(`[loader] activation failed for ${entry}`, error),
-    });
-    await this.hub.startAll();
-    this.cron.start();
-    this.timers.start();
+    try {
+      // Reserve the HTTP port BEFORE running any Worker init() handlers so an EADDRINUSE
+      // failure never triggers irreversible Slack/KV/timer side effects, and keep HTTP gated
+      // until Slack account startup checks (hub.startAll) complete.
+      this.http?.start({ ready: false });
+      await this.loader.loadDirectory(this.opts.config.workersDir, {
+        watch: this.opts.watchWorkers,
+        onInstalledWorkerError: (entry, error) =>
+          console.error(`[loader] activation failed for ${entry}`, error),
+      });
+      await this.hub.startAll();
+      this.cron.start();
+      this.timers.start();
+      this.http?.markReady();
+    } catch (err) {
+      await this.stopRuntime();
+      throw err;
+    }
+  }
+
+  private async stopRuntime(): Promise<void> {
+    this.http?.stop();
+    this.cron.stop();
+    this.loader.abortAll();
+    await this.timers.stop();
+    await this.loader.stopAll();
+    await this.workerDbs.closeAll();
+    await this.hub.stopAll();
   }
 
   async stop(): Promise<void> {
     try {
-      this.cron.stop();
-      this.loader.abortAll();
-      await this.timers.stop();
-      await this.loader.stopAll();
-      await this.workerDbs.closeAll();
-      await this.hub.stopAll();
-      this.db.close();
+      await this.stopRuntime();
+      if (!this.dbClosed) {
+        this.dbClosed = true;
+        this.db.close();
+      }
     } finally {
       this.dbOwnerLock?.release();
     }
@@ -162,19 +193,24 @@ export function createWorkerLoader(
   deps: WorkerRuntimeDeps,
   dispatcher: EventDispatcher,
   cron: CronScheduler,
+  http?: WorkerHttpServer | null,
 ): WorkerLoader {
   return new WorkerLoader(deps, {
     onWorkerLoaded(worker, opts) {
-      const { name, scheduledCrons, hasSlack } = worker.manifest;
+      const { name, scheduledCrons, hasSlack, hasFetch } = worker.manifest;
       dispatcher.registerWorker(worker, opts);
       deps.timers.registerWorker(worker);
+      http?.registerWorker(worker);
       for (const expr of scheduledCrons) {
         cron.register(name, expr, (minute) => worker.dispatchCron(expr, minute));
       }
-      console.log(`[worker] loaded "${name}" (slack=${hasSlack}, crons=${scheduledCrons.length})`);
+      console.log(
+        `[worker] loaded "${name}" (slack=${hasSlack}, fetch=${hasFetch}, crons=${scheduledCrons.length})`,
+      );
     },
     onWorkerActivated: (name) => dispatcher.startWorker(name),
     async onWorkerUnloading(name) {
+      http?.unregisterWorker(name);
       cron.unregisterWorker(name);
       deps.timers.unregisterWorker(name);
       await dispatcher.unregisterWorker(name);

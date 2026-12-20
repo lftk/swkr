@@ -313,4 +313,14 @@ export default {
     // @ts-expect-error scheduled context metadata is read-only
     ctx.selfUserId = "U1";
   },
+  async fetch(request, env, ctx) {
+    const method: string = request.method;
+    const accountId: string | null = ctx.accountId;
+    const selfUserId: string | null = ctx.selfUserId;
+    const aborted: boolean = ctx.signal.aborted;
+    ctx.waitUntil(env.kv.set("last_fetch", { method, accountId, selfUserId, aborted }));
+    // @ts-expect-error fetch context metadata is read-only
+    ctx.accountId = "other";
+    return Response.json({ ok: true });
+  },
 } satisfies SlackWorker<{ type: "private_rtm"; private_id: string }>;
