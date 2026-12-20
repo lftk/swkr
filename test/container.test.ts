@@ -9,7 +9,7 @@ import { localSlack, until } from "./local-slack.ts";
 
 function workspace() {
   const homeDir = mkdtempSync(join(tmpdir(), "swkr-live-"));
-  const config = loadConfig({ homeDir });
+  const config = loadConfig({ homeDir, http: { port: 0 } });
   function add(name: string, source: string, options = {}) {
     const dir = join(config.workersDir, name);
     mkdirSync(dir, { recursive: true });

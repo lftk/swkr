@@ -1,6 +1,7 @@
 import { loadCredentials, type SwkrConfig } from "../config.ts";
 import type { DaemonStatusResponse } from "../daemon/ipc-types.ts";
 import { describeVersion } from "../daemon/version.ts";
+import { formatWorkerFetchUrl } from "../runtime/http-server.ts";
 import type { SlackWorkersRepository } from "../storage/repository.ts";
 import { listInstalledWorkers } from "./worker.ts";
 
@@ -28,13 +29,19 @@ export function printStatus(
     const installation = installed.get(name);
     const meta = installation?.meta;
     const info = worker ?? meta;
+    const isAlive = worker ? worker.alive !== false : false;
     const state = repo.isPaused(name)
       ? "disabled"
       : worker
-        ? "running"
+        ? isAlive
+          ? "running"
+          : "crashed"
         : live
           ? "unloaded"
           : "offline";
+    const hasFetch = worker?.hasFetch ?? meta?.hasFetch ?? null;
+    const fetchUrl =
+      worker?.hasFetch && isAlive && live?.http ? formatWorkerFetchUrl(name, live.http.port) : null;
     return {
       name,
       state,
@@ -43,6 +50,8 @@ export function printStatus(
       activeEntryPath: worker?.entryPath ?? null,
       installedAt: meta?.installedAt ?? null,
       scheduledCrons: info?.scheduledCrons ?? null,
+      hasFetch,
+      fetchUrl,
     };
   });
 
@@ -56,6 +65,7 @@ export function printStatus(
             uptimeMs: live.uptimeMs,
             version: describeVersion(live),
             protocolVersion: live.protocolVersion,
+            http: live.http ?? null,
           }
         : { running: false, state: "stopped" },
       accounts: live
@@ -84,6 +94,7 @@ export function printStatus(
       `Daemon:     ${state} (pid=${live.pid}, uptime=${Math.round(live.uptimeMs / 1000)}s)`,
     );
     console.log(`Version:    ${describeVersion(live)}`);
+    console.log(`HTTP:       ${live.http ? live.http.url : "disabled"}`);
     console.log(
       `Accounts:   ${live.accounts.filter((a) => a.connected).length}/${live.accounts.length} connected`,
     );
@@ -100,8 +111,9 @@ export function printStatus(
   const width = Math.max(4, ...names.map((n) => n.length));
   console.log(`Workers (${names.length})`);
   for (const w of workers) {
+    const fetchSuffix = w.fetchUrl ? ` fetch=${w.fetchUrl}` : "";
     console.log(
-      `  ${w.name.padEnd(width)}  ${w.state.padEnd(8)}  timers=${w.pendingTimers} crons=${w.scheduledCrons?.join(", ") || "-"}`,
+      `  ${w.name.padEnd(width)}  ${w.state.padEnd(8)}  timers=${w.pendingTimers} crons=${w.scheduledCrons?.join(", ") || "-"}${fetchSuffix}`,
     );
     if (verbose) console.log(`    entry=${w.entryPath} installedAt=${w.installedAt ?? "-"}`);
   }

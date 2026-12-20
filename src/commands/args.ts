@@ -16,6 +16,7 @@ const options = {
   "--verbose": ["", "Include installation details, account errors and timers."],
   "--limit": ["<N>", "Show up to N recent logs (default 20)."],
   "--follow": ["", "Stream new logs after the initial results."],
+  "--port": ["<port>", "Override the local HTTP server port (0 for ephemeral)."],
   "--json": ["", "Output machine-readable JSON."],
 } as const;
 
@@ -66,6 +67,7 @@ const groups: Record<string, CommandSpec[]> = {
       name: "dev",
       description: "Run with hot reload using the daemon's live Slack connections.",
       args: ["[dir|file]"],
+      flags: ["--port"],
     },
     {
       name: "install",
@@ -181,6 +183,12 @@ function isPositiveSafeInt(value: string): boolean {
   return /^\d+$/.test(value) && Number.isSafeInteger(Number(value)) && Number(value) > 0;
 }
 
+function isValidPort(value: string): boolean {
+  if (!/^\d+$/.test(value)) return false;
+  const n = Number(value);
+  return Number.isSafeInteger(n) && n >= 0 && n <= 65535;
+}
+
 function buildCommanderOption(flag: Flag): Option {
   const [valuePlaceholder, description] = options[flag];
   const spec =
@@ -194,6 +202,9 @@ function buildCommanderOption(flag: Flag): Option {
       }
       if (flag === "--limit" && !isPositiveSafeInt(value)) {
         throw new InvalidArgumentError("Expected a positive --limit");
+      }
+      if (flag === "--port" && !isValidPort(value)) {
+        throw new InvalidArgumentError("Expected --port between 0 and 65535");
       }
       return value;
     });

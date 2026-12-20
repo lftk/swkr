@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import { readFileSync } from "node:fs";
 import type { AiResolvedRuntimeConfig } from "../ai/config-merge.ts";
 import type { WorkerStdioBridge } from "../ai/mcp.ts";
 import type { WorkerAiRuntime } from "../ai/runtime.ts";
@@ -45,8 +46,223 @@ const mcpStdioSubscribers = new Map<
     onClosed(reason?: string): void;
   }
 >();
+interface ActiveFetchReqStream {
+  controller: ReadableStreamDefaultController<Uint8Array>;
+  resolvePull: (() => void) | null;
+  closed: boolean;
+}
+
 const backgroundTasks = new Set<Promise<unknown>>();
 const activeAborts = new Map<string, AbortController>();
+const activeFetchReqStreams = new Map<string, ActiveFetchReqStream>();
+const activeFetchResPulls = new Map<string, () => void>();
+const activeFetchResCancels = new Map<string, () => void>();
+const NULL_BODY_STATUSES = new Set([101, 204, 205, 304]);
+const textEncoder = new TextEncoder();
+
+// Preserve Bun's implicit Content-Type / byte length metadata and track auto-decompressed
+// fetch() responses so stale Content-Encoding/Content-Length headers are never forwarded
+// alongside decoded body bytes.
+const NativeResponse = globalThis.Response;
+const implicitResponseContentTypes = new WeakMap<Response, string>();
+const implicitResponseByteLengths = new WeakMap<Response, number>();
+const formDataResponses = new WeakSet<Response>();
+const autoDecodedResponses = new WeakSet<Response>();
+const autoDecodedBodies = new WeakSet<ReadableStream<Uint8Array>>();
+const rawCompressedResponses = new WeakSet<Response>();
+
+function isTrackedAutoDecoded(res: unknown): boolean {
+  return res instanceof NativeResponse && !rawCompressedResponses.has(res) && autoDecodedResponses.has(res);
+}
+
+function isUntrackedPeekableEncoding(res: Response, contentEncoding: string | null): boolean {
+  if (!contentEncoding || autoDecodedResponses.has(res) || rawCompressedResponses.has(res) || res.url === "") {
+    return false;
+  }
+  const enc = contentEncoding.trim().toLowerCase();
+  return enc === "gzip" || enc === "x-gzip" || enc === "zstd";
+}
+
+function looksStillEncoded(contentEncoding: string, firstBytes: Uint8Array): boolean {
+  const enc = contentEncoding.trim().toLowerCase();
+  if (enc === "gzip" || enc === "x-gzip") {
+    return firstBytes.byteLength >= 2 && firstBytes[0] === 0x1f && firstBytes[1] === 0x8b;
+  }
+  if (enc === "zstd") {
+    return (
+      firstBytes.byteLength >= 4 &&
+      firstBytes[0] === 0x28 &&
+      firstBytes[1] === 0xb5 &&
+      firstBytes[2] === 0x2f &&
+      firstBytes[3] === 0xfd
+    );
+  }
+  return true;
+}
+
+const nativeResponseClone = NativeResponse.prototype.clone;
+NativeResponse.prototype.clone = function clone(this: Response): Response {
+  const wasDecoded = isTrackedAutoDecoded(this);
+  const cloned = nativeResponseClone.call(this);
+  const implicit = implicitResponseContentTypes.get(this);
+  if (implicit && !cloned.headers.has("content-type")) {
+    implicitResponseContentTypes.set(cloned, implicit);
+  }
+  const implicitLen = implicitResponseByteLengths.get(this);
+  if (implicitLen !== undefined) {
+    implicitResponseByteLengths.set(cloned, implicitLen);
+  }
+  if (formDataResponses.has(this)) {
+    formDataResponses.add(cloned);
+  }
+  if (rawCompressedResponses.has(this)) {
+    rawCompressedResponses.add(cloned);
+  } else if (wasDecoded) {
+    autoDecodedResponses.add(cloned);
+    // Cloning tees the stream, replacing both the clone's body and the original Response's body.
+    if (cloned.body) {
+      autoDecodedBodies.add(cloned.body);
+    }
+    if (this.body) {
+      autoDecodedBodies.add(this.body);
+    }
+  }
+  return cloned;
+};
+
+NativeResponse.json = function json(data: unknown, init?: ResponseInit): Response {
+  const serialized = JSON.stringify(data);
+  if (serialized === undefined) {
+    throw new TypeError("Value is not JSON serializable");
+  }
+  const headers = new Headers(init?.headers);
+  if (!headers.has("content-type")) {
+    headers.set("content-type", "application/json;charset=utf-8");
+  }
+  const res = new NativeResponse(serialized, { ...init, headers });
+  implicitResponseByteLengths.set(res, Buffer.byteLength(serialized, "utf8"));
+  return res;
+};
+
+const WrappedResponse = new Proxy(NativeResponse, {
+  construct(target, args, newTarget) {
+    const res = Reflect.construct(
+      target,
+      args,
+      newTarget === WrappedResponse ? target : newTarget,
+    ) as Response;
+    const body = args[0];
+    const init = args[1];
+    if (
+      (body instanceof ReadableStream && autoDecodedBodies.has(body)) ||
+      isTrackedAutoDecoded(init)
+    ) {
+      autoDecodedResponses.add(res);
+    }
+    if (typeof body === "string") {
+      if (!res.headers.has("content-type")) {
+        implicitResponseContentTypes.set(res, "text/plain;charset=utf-8");
+      }
+      implicitResponseByteLengths.set(res, Buffer.byteLength(body, "utf8"));
+    } else if (body instanceof Blob) {
+      if (!res.headers.has("content-type")) {
+        implicitResponseContentTypes.set(res, body.type || "application/octet-stream");
+      }
+      implicitResponseByteLengths.set(res, body.size);
+    } else if (body instanceof ArrayBuffer || ArrayBuffer.isView(body)) {
+      if (!res.headers.has("content-type")) {
+        implicitResponseContentTypes.set(res, "application/octet-stream");
+      }
+      implicitResponseByteLengths.set(res, body.byteLength);
+    } else if (body instanceof URLSearchParams) {
+      implicitResponseByteLengths.set(res, Buffer.byteLength(body.toString(), "utf8"));
+    } else if (body instanceof FormData) {
+      formDataResponses.add(res);
+    }
+    return res;
+  },
+});
+globalThis.Response = WrappedResponse;
+
+const nativeFetch = globalThis.fetch;
+if (typeof nativeFetch === "function") {
+  globalThis.fetch = Object.assign(
+    async (...args: Parameters<typeof fetch>): Promise<Response> => {
+      const res = await nativeFetch(...args);
+      const init = args[1] as (RequestInit & { decompress?: boolean }) | undefined;
+      if (init?.decompress === false) {
+        rawCompressedResponses.add(res);
+      } else if (res.headers.has("content-encoding")) {
+        autoDecodedResponses.add(res);
+        if (res.body) {
+          autoDecodedBodies.add(res.body);
+        }
+      }
+      return res;
+    },
+    nativeFetch,
+  ) as typeof fetch;
+}
+
+function toUint8Array(chunk: unknown): Uint8Array {
+  if (chunk instanceof Uint8Array) return chunk;
+  if (typeof chunk === "string") return textEncoder.encode(chunk);
+  if (ArrayBuffer.isView(chunk)) {
+    return new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+  }
+  if (chunk instanceof ArrayBuffer) return new Uint8Array(chunk);
+  throw new TypeError("Unsupported response stream chunk type");
+}
+
+function closeFetchReqStream(callId: string): void {
+  const entry = activeFetchReqStreams.get(callId);
+  if (!entry || entry.closed) return;
+  entry.closed = true;
+  activeFetchReqStreams.delete(callId);
+  const resolvePull = entry.resolvePull;
+  entry.resolvePull = null;
+  try {
+    entry.controller.close();
+  } catch {
+    // already closed or cancelled
+  }
+  resolvePull?.();
+}
+
+function errorFetchReqStream(callId: string, err: Error): void {
+  const entry = activeFetchReqStreams.get(callId);
+  if (!entry || entry.closed) return;
+  entry.closed = true;
+  activeFetchReqStreams.delete(callId);
+  const resolvePull = entry.resolvePull;
+  entry.resolvePull = null;
+  try {
+    entry.controller.error(err);
+  } catch {
+    // already errored or closed
+  }
+  resolvePull?.();
+}
+
+function isValidSerializedStatus(res: Response): boolean {
+  return (
+    res.type !== "error" &&
+    Number.isInteger(res.status) &&
+    (res.status === 101 || (res.status >= 200 && res.status <= 599))
+  );
+}
+
+if (typeof Bun !== "undefined" && typeof Bun.plugin === "function") {
+  Bun.plugin({
+    name: "swkr-html-text",
+    setup(build) {
+      build.onLoad({ filter: /\.html$/i }, (args) => ({
+        exports: { default: readFileSync(args.path, "utf8") },
+        loader: "object",
+      }));
+    },
+  });
+}
 
 let aiRuntimePromise: Promise<WorkerAiRuntime> | null = null;
 let aiRuntimeInstance: WorkerAiRuntime | null = null;
@@ -289,11 +505,19 @@ function createAiBinding(slack: SlackBinding): AiBinding {
 function createExecutionContext(
   callId: string,
   meta: { accountId: string | null; selfUserId: string | null },
-): { ctx: SlackExecutionContext; done: () => void } {
+  onAllSettled?: () => void,
+): { ctx: SlackExecutionContext; done: () => void; releaseAbortIfIdle: () => void } {
   const controller = new AbortController();
   activeAborts.set(callId, controller);
   let finished = false;
   let pending = 0;
+
+  const finalizeIfDone = () => {
+    if (finished && pending === 0) {
+      activeAborts.delete(callId);
+      onAllSettled?.();
+    }
+  };
 
   const ctx: SlackExecutionContext = Object.freeze({
     signal: controller.signal,
@@ -313,7 +537,8 @@ function createExecutionContext(
         .finally(() => {
           backgroundTasks.delete(wrapped);
           postToHost({ type: "background", callId, delta: -1 });
-          if (--pending === 0 && finished) activeAborts.delete(callId);
+          pending--;
+          finalizeIfDone();
         });
       backgroundTasks.add(wrapped);
     },
@@ -323,7 +548,12 @@ function createExecutionContext(
     ctx,
     done: () => {
       finished = true;
-      if (!pending) activeAborts.delete(callId);
+      finalizeIfDone();
+    },
+    releaseAbortIfIdle: () => {
+      if (pending === 0) {
+        activeAborts.delete(callId);
+      }
     },
   };
 }
@@ -525,12 +755,16 @@ self.onmessage = async (ev: { data: HostToWorkerMessage }) => {
       return;
     }
 
-    case "cancel":
-      activeAborts.get(msg.callId)?.abort("timeout");
+    case "cancel": {
+      const controller = activeAborts.get(msg.callId);
+      if (controller) {
+        callContext.run(msg.callId, () => controller.abort(msg.reason ?? "timeout"));
+      }
       return;
+    }
     case "abort_active":
-      for (const controller of activeAborts.values()) {
-        controller.abort("shutdown");
+      for (const [id, controller] of activeAborts.entries()) {
+        callContext.run(id, () => controller.abort("shutdown"));
       }
       return;
     case "set_vars": {
@@ -540,6 +774,47 @@ self.onmessage = async (ev: { data: HostToWorkerMessage }) => {
     case "set_ai_config": {
       currentAiConfig = msg.config;
       currentDefaultAccount = msg.defaultAccount;
+      return;
+    }
+
+    case "fetch_req_chunk": {
+      const entry = activeFetchReqStreams.get(msg.callId);
+      if (!entry || entry.closed) return;
+      const resolvePull = entry.resolvePull;
+      entry.resolvePull = null;
+      callContext.run(msg.callId, () => {
+        try {
+          entry.controller.enqueue(msg.chunk);
+        } catch {
+          entry.closed = true;
+          activeFetchReqStreams.delete(msg.callId);
+        }
+        resolvePull?.();
+      });
+      return;
+    }
+
+    case "fetch_req_end": {
+      callContext.run(msg.callId, () => closeFetchReqStream(msg.callId));
+      return;
+    }
+
+    case "fetch_req_error": {
+      callContext.run(msg.callId, () => errorFetchReqStream(msg.callId, new Error(msg.error)));
+      return;
+    }
+
+    case "fetch_res_pull": {
+      activeFetchResPulls.get(msg.callId)?.();
+      return;
+    }
+
+    case "fetch_res_cancel": {
+      const cancel = activeFetchResCancels.get(msg.callId);
+      if (cancel) {
+        activeFetchResCancels.delete(msg.callId);
+        callContext.run(msg.callId, cancel);
+      }
       return;
     }
 
@@ -619,6 +894,397 @@ self.onmessage = async (ev: { data: HostToWorkerMessage }) => {
           }
         },
       );
+      return;
+    }
+
+    case "dispatch_fetch": {
+      const { callId, request: reqSpec, accountId, selfUserId } = msg;
+      const requestAbort = new AbortController();
+      let headSent = false;
+      let releaseAbortIfIdle: () => void = () => {};
+      const onCtxAbort = () => {
+        const reason = ctx.signal.reason;
+        requestAbort.abort(reason);
+        errorFetchReqStream(
+          callId,
+          new Error(`Fetch request aborted: ${String(reason ?? "aborted")}`),
+        );
+        if (!headSent) {
+          // Release per-call maps and abort controller immediately so an unresponsive handler
+          // that ignores ctx.signal cannot retain closures or controllers across timeouts.
+          activeFetchResPulls.delete(callId);
+          activeFetchResCancels.delete(callId);
+          releaseAbortIfIdle();
+        }
+      };
+
+      const exec = createExecutionContext(
+        callId,
+        { accountId, selfUserId },
+        () => {
+          ctx.signal.removeEventListener("abort", onCtxAbort);
+          errorFetchReqStream(callId, new Error("Fetch call completed"));
+        },
+      );
+      const { ctx, done } = exec;
+      releaseAbortIfIdle = exec.releaseAbortIfIdle;
+
+      if (ctx.signal.aborted) {
+        onCtxAbort();
+      } else {
+        ctx.signal.addEventListener("abort", onCtxAbort, { once: true });
+      }
+
+      let bodyStream: ReadableStream<Uint8Array> | undefined;
+      if (reqSpec.hasBody) {
+        bodyStream = new ReadableStream<Uint8Array>(
+          {
+            start(controller) {
+              activeFetchReqStreams.set(callId, {
+                controller,
+                resolvePull: null,
+                closed: false,
+              });
+            },
+            pull() {
+              const entry = activeFetchReqStreams.get(callId);
+              if (!entry || entry.closed) return;
+              return new Promise<void>((resolve) => {
+                entry.resolvePull = resolve;
+                postToHost({ type: "fetch_req_pull", callId });
+              });
+            },
+            cancel() {
+              const entry = activeFetchReqStreams.get(callId);
+              if (entry) {
+                entry.closed = true;
+                const resolvePull = entry.resolvePull;
+                entry.resolvePull = null;
+                activeFetchReqStreams.delete(callId);
+                resolvePull?.();
+              }
+              postToHost({ type: "fetch_req_cancel", callId });
+            },
+          },
+          { highWaterMark: 0 },
+        );
+      }
+
+      let activeReader: ReadableStreamDefaultReader<unknown> | null = null;
+      let resCancelled = false;
+      let pullRequested = false;
+      let wakePull: (() => void) | null = null;
+      let resolveReadAbort: (() => void) | null = null;
+
+      const triggerResPull = () => {
+        pullRequested = true;
+        const wake = wakePull;
+        wakePull = null;
+        wake?.();
+      };
+      activeFetchResPulls.set(callId, triggerResPull);
+
+      const cancelResponseStream = () => {
+        if (resCancelled) return;
+        resCancelled = true;
+        requestAbort.abort("client_disconnect");
+        const wake = wakePull;
+        wakePull = null;
+        wake?.();
+        resolveReadAbort?.();
+        if (activeReader) {
+          void activeReader.cancel("client_disconnect").catch(() => {});
+        }
+      };
+      activeFetchResCancels.set(callId, cancelResponseStream);
+
+      const waitForResPull = (): Promise<boolean> => {
+        if (resCancelled || ctx.signal.aborted) return Promise.resolve(false);
+        if (pullRequested) {
+          pullRequested = false;
+          return Promise.resolve(true);
+        }
+        return new Promise<boolean>((resolve) => {
+          wakePull = () => {
+            if (resCancelled || ctx.signal.aborted) {
+              resolve(false);
+            } else {
+              pullRequested = false;
+              resolve(true);
+            }
+          };
+        });
+      };
+
+      try {
+        await runCall(callId, async () => {
+          if (!loadedWorker || !envProxy) throw new Error("Worker not loaded");
+          if (typeof loadedWorker.fetch !== "function") {
+            const err = new Error("Worker has no fetch() handler") as Error & { code?: string };
+            err.code = "NO_FETCH";
+            throw err;
+          }
+
+          const reqInit: RequestInit = {
+            method: reqSpec.method,
+            headers: new Headers(reqSpec.headers),
+            signal: requestAbort.signal,
+          };
+          if (bodyStream) {
+            reqInit.body = bodyStream;
+          }
+          const webRequest = new Request(reqSpec.url, reqInit);
+
+          const res = await loadedWorker.fetch(webRequest, envProxy, ctx);
+          if (!(res instanceof NativeResponse)) {
+            throw new Error("Worker fetch() must return a Response");
+          }
+
+          if (!isValidSerializedStatus(res)) {
+            void res.body?.cancel().catch(() => {});
+            throw new Error(
+              `Worker fetch() returned invalid Response (type=${res.type}, status=${res.status})`,
+            );
+          }
+
+          if (ctx.signal.aborted) {
+            void res.body?.cancel().catch(() => {});
+            throw new Error(`Fetch aborted: ${String(ctx.signal.reason ?? "aborted")}`);
+          }
+
+          const isHeadRequest = reqSpec.method.toUpperCase() === "HEAD";
+          // Capture headers BEFORE accessing res.body so Bun materializes lazy headers
+          // (e.g., FormData multipart boundary and URLSearchParams Content-Type).
+          const rawHeaderEntries = Array.from(res.headers.entries());
+          const hadContentType = res.headers.has("content-type");
+          const hadContentLength = res.headers.has("content-length");
+          const contentEncodingHeader = res.headers.get("content-encoding");
+
+          const hasBody =
+            !isHeadRequest && res.body !== null && !NULL_BODY_STATUSES.has(res.status);
+
+          // Validate body availability and acquire the reader BEFORE publishing fetch_res_head
+          // so consumed/locked Responses cleanly fail with HTTP 500 instead of resetting mid-response.
+          let reader: ReadableStreamDefaultReader<unknown> | null = null;
+          if (hasBody && res.body) {
+            if (res.bodyUsed) {
+              throw new Error("Worker fetch() returned a Response whose body was already consumed");
+            }
+            reader = res.body.getReader() as ReadableStreamDefaultReader<unknown>;
+          }
+
+          let stripDecodedEncoding = isTrackedAutoDecoded(res);
+          let prefetchedChunk: Uint8Array | null = null;
+          let prefetchedDone = false;
+
+          const makeReadNextOrAbort = (r: ReadableStreamDefaultReader<unknown>) => (): Promise<
+            Awaited<ReturnType<typeof r.read>> | { aborted: true }
+          > =>
+            new Promise((resolve, reject) => {
+              if (resCancelled || ctx.signal.aborted) {
+                resolve({ aborted: true });
+                return;
+              }
+              const onAbort = () => {
+                resolveReadAbort = null;
+                resolve({ aborted: true });
+              };
+              resolveReadAbort = onAbort;
+              r.read().then(
+                (result) => {
+                  if (resolveReadAbort === onAbort) resolveReadAbort = null;
+                  resolve(result);
+                },
+                (err) => {
+                  if (resolveReadAbort === onAbort) resolveReadAbort = null;
+                  reject(err);
+                },
+              );
+            });
+
+          // For untracked Bun.fetch() gzip/zstd responses, abortably peek the first non-empty
+          // chunk to distinguish decompressed bytes from raw `{ decompress: false }`.
+          if (
+            !stripDecodedEncoding &&
+            isUntrackedPeekableEncoding(res, contentEncodingHeader) &&
+            reader &&
+            contentEncodingHeader
+          ) {
+            activeReader = reader;
+            const onPeekAbort = () => {
+              resolveReadAbort?.();
+              void reader.cancel(ctx.signal.reason).catch(() => {});
+            };
+            ctx.signal.addEventListener("abort", onPeekAbort, { once: true });
+            const peekNext = makeReadNextOrAbort(reader);
+            try {
+              while (true) {
+                const first = await peekNext();
+                if (resCancelled || ctx.signal.aborted || "aborted" in first) {
+                  void reader.cancel(ctx.signal.reason ?? "aborted").catch(() => {});
+                  throw new Error(`Fetch aborted: ${String(ctx.signal.reason ?? "aborted")}`);
+                }
+                if (first.done) {
+                  prefetchedDone = true;
+                  stripDecodedEncoding = true;
+                  break;
+                }
+                if (first.value === undefined || first.value === null) continue;
+                const bytes = toUint8Array(first.value);
+                if (bytes.byteLength > 0) {
+                  prefetchedChunk = bytes;
+                  stripDecodedEncoding = !looksStillEncoded(contentEncodingHeader, bytes);
+                  break;
+                }
+              }
+            } finally {
+              ctx.signal.removeEventListener("abort", onPeekAbort);
+              activeReader = null;
+            }
+          }
+
+          const headers = rawHeaderEntries.filter(([key]) => {
+            if (!stripDecodedEncoding) return true;
+            const lower = key.toLowerCase();
+            return lower !== "content-encoding" && lower !== "content-length";
+          });
+          if (!hadContentType) {
+            const implicitCt = implicitResponseContentTypes.get(res);
+            if (implicitCt) {
+              headers.push(["content-type", implicitCt]);
+            }
+          }
+          if (isHeadRequest && !hadContentLength && !stripDecodedEncoding && !NULL_BODY_STATUSES.has(res.status)) {
+            let implicitLen = implicitResponseByteLengths.get(res);
+            if (implicitLen === undefined && formDataResponses.has(res) && !res.bodyUsed) {
+              implicitLen = (await res.arrayBuffer()).byteLength;
+            }
+            if (implicitLen !== undefined) {
+              headers.push(["content-length", String(implicitLen)]);
+            } else if (res.body !== null) {
+              // Avoid synthesizing a misleading Content-Length: 0 for unknown-length HEAD bodies.
+              headers.push(["transfer-encoding", "chunked"]);
+            }
+          }
+
+          const isReqBodyActive = () => Boolean(bodyStream && bodyStream.locked);
+
+          headSent = true;
+          postToHost({
+            type: "fetch_res_head",
+            callId,
+            status: res.status,
+            statusText: res.statusText,
+            headers,
+            hasBody,
+            reqBodyActive: isReqBodyActive(),
+          });
+
+          if (!hasBody || !reader) {
+            if (res.body && !res.bodyUsed && !res.body.locked) {
+              void res.body.cancel().catch(() => {});
+            }
+            return;
+          }
+
+          activeReader = reader;
+          const readNextOrAbort = makeReadNextOrAbort(reader);
+          const onShutdownAbort = () => {
+            const wake = wakePull;
+            wakePull = null;
+            wake?.();
+            resolveReadAbort?.();
+            void reader.cancel(ctx.signal.reason).catch(() => {});
+          };
+          if (resCancelled) {
+            void reader.cancel("client_disconnect").catch(() => {});
+            return;
+          }
+          if (ctx.signal.aborted) {
+            void reader.cancel(ctx.signal.reason).catch(() => {});
+            const abortMsg = `Response stream interrupted: ${String(ctx.signal.reason ?? "aborted")}`;
+            postToHost({ type: "fetch_res_error", callId, error: abortMsg });
+            throw new Error(abortMsg);
+          }
+          ctx.signal.addEventListener("abort", onShutdownAbort, { once: true });
+          try {
+            while (await waitForResPull()) {
+              if (prefetchedChunk) {
+                const chunk = prefetchedChunk;
+                prefetchedChunk = null;
+                postToHost({ type: "fetch_res_chunk", callId, chunk });
+                continue;
+              }
+              if (prefetchedDone) {
+                postToHost({
+                  type: "fetch_res_end",
+                  callId,
+                  reqBodyActive: isReqBodyActive(),
+                });
+                return;
+              }
+              let sentChunk = false;
+              while (!sentChunk) {
+                const readResult = await readNextOrAbort();
+                if (resCancelled) {
+                  void reader.cancel("client_disconnect").catch(() => {});
+                  return;
+                }
+                if (ctx.signal.aborted || "aborted" in readResult) {
+                  void reader.cancel(ctx.signal.reason).catch(() => {});
+                  const abortMsg = `Response stream interrupted: ${String(ctx.signal.reason ?? "aborted")}`;
+                  postToHost({ type: "fetch_res_error", callId, error: abortMsg });
+                  throw new Error(abortMsg);
+                }
+                const { done: streamDone, value } = readResult;
+                if (streamDone) {
+                  postToHost({
+                    type: "fetch_res_end",
+                    callId,
+                    reqBodyActive: isReqBodyActive(),
+                  });
+                  return;
+                }
+                if (value === undefined || value === null) continue;
+                const bytes = toUint8Array(value);
+                if (bytes.byteLength > 0) {
+                  postToHost({ type: "fetch_res_chunk", callId, chunk: bytes });
+                  sentChunk = true;
+                }
+              }
+            }
+            if (ctx.signal.aborted && !resCancelled) {
+              void reader.cancel(ctx.signal.reason).catch(() => {});
+              const abortMsg = `Response stream interrupted: ${String(ctx.signal.reason ?? "aborted")}`;
+              postToHost({ type: "fetch_res_error", callId, error: abortMsg });
+              throw new Error(abortMsg);
+            }
+            if (!resCancelled) {
+              postToHost({
+                type: "fetch_res_end",
+                callId,
+                reqBodyActive: isReqBodyActive(),
+              });
+            }
+          } catch (streamErr) {
+            if (!resCancelled && !ctx.signal.aborted) {
+              postToHost({
+                type: "fetch_res_error",
+                callId,
+                error: streamErr instanceof Error ? streamErr.message : String(streamErr),
+              });
+            }
+            throw streamErr;
+          } finally {
+            ctx.signal.removeEventListener("abort", onShutdownAbort);
+            activeReader = null;
+          }
+        });
+      } finally {
+        activeFetchResPulls.delete(callId);
+        activeFetchResCancels.delete(callId);
+        done();
+      }
       return;
     }
 

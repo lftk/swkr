@@ -186,6 +186,7 @@ const InstalledWorkerSchema = v.object({
   entryFile: v.string(),
   installedAt: v.string(),
   scheduledCrons: v.array(v.string()),
+  hasFetch: v.optional(v.boolean()),
   sizeBytes: NonNegativeSafeInt,
   bundleSha256: v.optional(NonEmptyTrimmedString),
   bundledSkills: v.optional(BundledSkillsSnapshotSchema),
