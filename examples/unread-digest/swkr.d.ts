@@ -99,6 +99,29 @@ interface KvEntry {
   value: unknown;
 }
 
+type DbParam = string | number | bigint | boolean | null | Uint8Array;
+
+interface DbRunResult {
+  changes: number;
+  lastInsertRowid: number | bigint;
+}
+
+interface DbPreparedStatement {
+  bind(...values: DbParam[]): DbPreparedStatement;
+  all<T = Record<string, unknown>>(): Promise<T[]>;
+  first<T = Record<string, unknown>>(): Promise<T | null>;
+  run(): Promise<DbRunResult>;
+}
+
+interface DbBinding {
+  /** Execute DDL or multi-statement SQL without parameters (e.g. schema initialization or migrations). */
+  exec(sql: string): Promise<void>;
+  /** Create a parameterized prepared statement (recommended for all reads and writes). */
+  prepare(sql: string): DbPreparedStatement;
+  /** Execute prepared statements atomically inside a single transaction. */
+  batch(statements: DbPreparedStatement[]): Promise<DbRunResult[]>;
+}
+
 type SlackMethods = import("@slack/web-api").Methods;
 type SlackApiCallResult = import("@slack/web-api").WebAPICallResult;
 
@@ -616,6 +639,7 @@ interface SlackWorkerEnv {
   vars: Readonly<SlackWorkerVars>;
   slack: SlackBinding;
   kv: KvBinding;
+  db: DbBinding;
   timers: TimersBinding;
   log: LogBinding;
   ai: AiBinding;

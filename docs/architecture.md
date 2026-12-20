@@ -67,7 +67,7 @@ The running thread serves events while the candidate initializes. The loader sta
 
 The daemon reports invalid installation metadata and continues loading other Workers. Replacement and removal require a valid matching installation with exactly two regular files, `main.js` and `meta.json`. Uninstall removes these files individually and only removes the directory if empty.
 
-Disabling or unloading a Worker releases its watches. Uninstalling clears files, timers, cron state and pause state. `--purge` also removes KV, secrets and logs.
+Disabling or unloading a Worker releases its watches and closes its `env.db` connection. Uninstalling clears files, timers, cron state and pause state. `--purge` also removes KV, the Worker’s SQLite database (`db.sqlite` plus `-wal`/`-shm`), secrets and logs.
 
 ### Scheduling
 
@@ -93,8 +93,16 @@ SQLite uses WAL and strict tables in `data/swkr.db`. The control socket limits e
 
 Each log insert trims older rows in the same transaction. Successful handlers generate no automatic entries. The database limit is independent of the daemon log file.
 
+### Per-Worker databases (`env.db`)
+
+Each Worker that calls `env.db` receives a dedicated SQLite database lazily opened at `<dirname(dbPath)>/worker-dbs/<workerName>/db.sqlite` (default `~/.swkr/data/worker-dbs/<workerName>/db.sqlite`, mode `0600` inside a `0700` directory). No SQL table-name rewriting is performed.
+
+- **Off-main-thread execution & isolation** — Each file-backed Worker activation runs SQLite on its own lazily-spawned Bun Worker thread (`worker-db-thread.ts`) so slow queries or lock waits never block the daemon event loop, and connection-local settings (such as `PRAGMA foreign_keys`) cannot leak across overlapping activations during reload. Connections open with `PRAGMA journal_mode = WAL`, `PRAGMA busy_timeout = 5000`, `PRAGMA foreign_keys = ON`, `PRAGMA synchronous = NORMAL`, defensive mode enabled, extension loading disabled, `limits.attach = 0`, `readBigInts: true` (losslessly preserving 64-bit integers beyond `Number.MAX_SAFE_INTEGER` as `bigint`), and a SQLite authorizer denying `SQLITE_ATTACH`, `SQLITE_DETACH`, and legacy store-directory PRAGMAs.
+- **Transactions & retry safety** — Prepared statements (`all`, `first`, `run`, and `batch`) reject trailing multi-statement SQL. `env.db.batch(statements)` runs statements atomically inside `BEGIN IMMEDIATE ... COMMIT`, denying nested `BEGIN`/`COMMIT`/`ROLLBACK` statements during the batch and rolling back on any failure. Committed or uncertain database mutations (including `exec()` and DML with `RETURNING`) trip the Host side-effect guard so automatic event retries never duplicate database writes, while read-only queries remain retryable.
+- **Lifecycle** — Connections close gracefully when their activation exits (reload, unload, disable, uninstall, or daemon shutdown). `swkr uninstall <name>` retains `db.sqlite`; `swkr uninstall <name> --purge` coordinates with the daemon’s activation queue (`POST /workers/purge-db`) before deleting `db.sqlite`, `-wal`, `-shm`, and `-journal` (plus the empty directory). Daemon `health` advertises `db-v1` so installing a DB-using Worker against an older daemon fails fast before modifying disk.
+
 ## Development sessions
 
-`swkr dev` runs a local loader, dispatcher and schedulers with an in-memory database. The daemon supplies live events, secrets and Slack API access through IPC. Slack writes take effect immediately.
+`swkr dev` runs a local loader, dispatcher, per-Worker in-memory `env.db` connections and schedulers with an in-memory database. The daemon supplies live events, secrets and Slack API access through IPC. Slack writes take effect immediately.
 
 The event stream uses newline-delimited JSON with keepalives. Each session publishes its presence watches after connecting. A full stream buffer closes the session. On disconnect the daemon drops the session’s watches and ignores late updates.

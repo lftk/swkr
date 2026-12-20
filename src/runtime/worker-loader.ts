@@ -1,5 +1,6 @@
 import { existsSync, statSync, watch, type FSWatcher } from "node:fs";
 import {
+  hasDiscoverableWorker,
   isStandaloneWorkerScript,
   listInstalledWorkers,
   workerDirectory,
@@ -15,6 +16,7 @@ import {
   resolveWorkerEntry,
 } from "../worker-config.ts";
 import { BunWorkerHost, type WorkerInstance, type WorkerRuntimeDeps } from "./worker-host.ts";
+import { purgeWorkerDatabaseAsync } from "../storage/worker-db.ts";
 
 const RELOAD_DEBOUNCE_MS = 300;
 
@@ -135,6 +137,7 @@ export class WorkerLoader {
         if (!entry || this.deps.repo.isPaused(workerName)) {
           this.installations.delete(join(dir, "main.js"));
           if (current) await this.detach(current);
+          else await this.deps.workerDbs?.close(workerName);
           return [];
         }
         const worker = await this.activate(entry, findWorkerProject(entry), current, force);
@@ -150,10 +153,40 @@ export class WorkerLoader {
     return this.listWorkers().map((w) => w.manifest.name);
   }
 
+  async purgeWorkerDatabase(workerName: string, systemDbPath: string): Promise<boolean> {
+    if (!this.watchedDir) throw new Error("Daemon is starting");
+    const root = this.watchedDir;
+    const dir = workerDirectory(root, workerName);
+    const assertNotInstalledOrActive = () => {
+      const current = this.listWorkers().find((w) => w.manifest.name === workerName);
+      const entry = resolveWorkerEntry(dir, { preferBundle: true });
+      const discovered = hasDiscoverableWorker(root, workerName);
+      if (current || entry || discovered) {
+        throw new Error(
+          `Worker "${workerName}" is still installed or active; refusing to purge database.`,
+        );
+      }
+    };
+    return this.serialize(async () => {
+      assertNotInstalledOrActive();
+      await this.deps.workerDbs?.ensureClosed(workerName);
+      // Re-check immediately before every unlink attempt in case a concurrent install published
+      // files onto disk while waiting for native SQLite execution to exit.
+      const purged = await purgeWorkerDatabaseAsync(systemDbPath, workerName, {
+        beforeEachAttempt: assertNotInstalledOrActive,
+      });
+      // Clear retained KV, timers, secrets, logs, and disabled state inside the same serialized
+      // daemon queue so a concurrent reinstall cannot observe half-purged state or lose new state.
+      this.deps.repo.clearWorkerState(workerName, true);
+      return purged;
+    });
+  }
+
   private async detach(worker: WorkerInstance): Promise<void> {
     await this.callbacks.onWorkerUnloading(worker.manifest.name);
     await worker.shutdown();
     this.workersByEntry.delete(worker.entryPath);
+    await this.deps.workerDbs?.close(worker.manifest.name);
   }
 
   async reloadEntry(entryPath: string, force = false): Promise<void> {

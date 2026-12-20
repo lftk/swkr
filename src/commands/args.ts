@@ -12,7 +12,7 @@ const options = {
   "--worker": ["<name>", "Override the Worker name from the current project."],
   "--name": ["<name>", "Set the Worker name."],
   "--start": ["", "Start the daemon if needed and verify activation."],
-  "--purge": ["", "Also delete retained KV, secrets and logs."],
+  "--purge": ["", "Also delete retained KV, database, secrets and logs."],
   "--verbose": ["", "Include installation details, account errors and timers."],
   "--limit": ["<N>", "Show up to N recent logs (default 20)."],
   "--follow": ["", "Stream new logs after the initial results."],

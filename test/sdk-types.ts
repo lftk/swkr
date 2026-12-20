@@ -270,6 +270,31 @@ export default {
       const aiText: string = aiRes.text;
       void aiText;
       await env.ai.run({ prompt: "x", slackTools: true });
+      await env.db.exec("CREATE TABLE IF NOT EXISTS items (id INTEGER PRIMARY KEY, name TEXT)");
+      const insertStmt = env.db.prepare("INSERT INTO items (name) VALUES (?)");
+      const runRes = await insertStmt.bind("hello").run();
+      const changes: number = runRes.changes;
+      const lastId: number | bigint = runRes.lastInsertRowid;
+      const batchRes = await env.db.batch([
+        insertStmt.bind("a"),
+        env.db.prepare("INSERT INTO items (id, name) VALUES (?, ?)").bind(9007199254740993n, null),
+      ]);
+      const firstChanges: number | undefined = batchRes[0]?.changes;
+      const allRows = await env.db
+        .prepare("SELECT id, name FROM items WHERE name = ?")
+        .bind("hello")
+        .all<{ id: number; name: string }>();
+      const firstRow = await env.db
+        .prepare("SELECT id, name FROM items WHERE id = ?")
+        .bind(1, true, null, new Uint8Array([1, 2]))
+        .first<{ id: number; name: string }>();
+      const firstName: string | undefined = firstRow?.name;
+      const allCount: number = allRows.length;
+      void [changes, lastId, firstChanges, firstName, allCount];
+      // @ts-expect-error objects are not valid DbParam values
+      insertStmt.bind({ bad: true });
+      // @ts-expect-error undefined is not a valid DbParam value
+      insertStmt.bind(undefined);
     }
     // @ts-expect-error event metadata is read-only
     ctx.accountId = "other";

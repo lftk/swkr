@@ -1,6 +1,8 @@
 import type { AiResolvedRuntimeConfig } from "../ai/config-merge.ts";
 import type { LiveEvent } from "../slack/event.ts";
 import type {
+  DbParam,
+  DbRunResult,
   KvEntry,
   KvSetOptions,
   PresenceWatch,
@@ -12,6 +14,11 @@ import type {
   WorkerShutdownReason,
 } from "../sdk/index.ts";
 import type { WorkerLogLevel } from "../storage/repository.ts";
+
+export interface DbBatchStatement {
+  sql: string;
+  params: DbParam[];
+}
 
 export interface EnvRpcMap {
   "slack.listAccounts": { args: []; result: SlackAccountInfo[] };
@@ -29,6 +36,11 @@ export interface EnvRpcMap {
   "kv.set": { args: [key: string, value: unknown, opts?: KvSetOptions]; result: void };
   "kv.delete": { args: [key: string]; result: void };
   "kv.list": { args: [prefix?: string]; result: KvEntry[] };
+  "db.exec": { args: [sql: string]; result: void };
+  "db.all": { args: [sql: string, params: DbParam[]]; result: Record<string, unknown>[] };
+  "db.first": { args: [sql: string, params: DbParam[]]; result: Record<string, unknown> | null };
+  "db.run": { args: [sql: string, params: DbParam[]]; result: DbRunResult };
+  "db.batch": { args: [statements: DbBatchStatement[]]; result: DbRunResult[] };
   "timers.set": { args: [key: string, opts: SetTimerOptions]; result: void };
   "timers.cancel": { args: [key: string]; result: void };
   "timers.list": { args: [prefix?: string]; result: SlackTimerEvent[] };

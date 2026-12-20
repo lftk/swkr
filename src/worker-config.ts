@@ -201,13 +201,19 @@ function isScriptPath(filePath: string): boolean {
 
 export function canonicalizeFsPath(filePath: string): string {
   const abs = resolve(filePath);
-  try {
-    return realpathSync(abs);
-  } catch {
+  const suffix: string[] = [];
+  let cur = abs;
+  while (true) {
     try {
-      return join(realpathSync(dirname(abs)), basename(abs));
+      const real = realpathSync(cur);
+      return suffix.length === 0 ? real : join(real, ...suffix.reverse());
     } catch {
-      return abs;
+      const parent = dirname(cur);
+      if (parent === cur) {
+        return abs;
+      }
+      suffix.push(basename(cur));
+      cur = parent;
     }
   }
 }

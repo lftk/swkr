@@ -1078,8 +1078,11 @@ test("compiled standalone binary runs AI Worker with bundled skills after deleti
       h.entry,
       `export default {
         async slack(ev, env, ctx) {
+          await env.db.exec("CREATE TABLE IF NOT EXISTS runs (id INTEGER PRIMARY KEY, text TEXT)");
+          await env.db.prepare("INSERT INTO runs (text) VALUES (?)").bind(ev.text ?? "hi").run();
+          const saved = await env.db.prepare("SELECT text FROM runs ORDER BY id DESC").first<{ text: string }>();
           const out = await env.ai.run({
-            prompt: ev.text ?? "hi",
+            prompt: saved?.text ?? "hi",
             skills: { pin: ["bin-skill"] },
             signal: ctx.signal,
           });
@@ -1091,6 +1094,7 @@ test("compiled standalone binary runs AI Worker with bundled skills after deleti
     await h.start();
     const health = await h.ipc.health();
     expect(health?.capabilities).toContain("ai-v1");
+    expect(health?.capabilities).toContain("db-v1");
 
     await h.run("install", h.src);
     // Delete source directory completely — installed binary Worker must stay independent!
@@ -1100,6 +1104,7 @@ test("compiled standalone binary runs AI Worker with bundled skills after deleti
     h.mock.send({ type: "message", channel: "C", user: "Alice", ts: "1", text: "run ai" });
     await until(() => h.repo.kv.get("bin-ai", "ai_out") !== null, 8_000);
     expect(h.repo.kv.get("bin-ai", "ai_out")).toEqual({ ok: true, hasPinnedRule: true });
+    expect(existsSync(join(h.home, "data", "worker-dbs", "bin-ai", "db.sqlite"))).toBe(true);
 
     // Tamper with installed main.js to simulate main/meta mismatch -> reload must fail and preserve running Worker!
     const installedMain = join(h.home, "workers", "bin-ai", "main.js");
