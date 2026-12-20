@@ -52,9 +52,15 @@ const AUTH_ERROR_CODES = new Set([
   "account_inactive",
 ]);
 
+export interface SlackClientOptions {
+  /** Override WebSocket + RTM hello handshake timeout in milliseconds (default 30000). */
+  connectTimeoutMs?: number;
+}
+
 export class SlackPersonalClient implements SlackAccountTransport {
   public readonly accountId: string;
   private readonly apiBaseUrl: string;
+  private readonly connectTimeoutMs: number;
   private selfUserId: string | null = null;
   private ws: WebSocket | null = null;
   private callbacks: SlackClientCallbacks | null = null;
@@ -67,9 +73,13 @@ export class SlackPersonalClient implements SlackAccountTransport {
   private lastPongAt = 0;
   private wsMsgId = 1;
 
-  constructor(private readonly credentials: SlackCredentials) {
+  constructor(
+    private readonly credentials: SlackCredentials,
+    options: SlackClientOptions = {},
+  ) {
     this.accountId = credentials.accountId;
     this.apiBaseUrl = (credentials.apiBaseUrl ?? DEFAULT_API_BASE_URL).replace(/\/+$/, "");
+    this.connectTimeoutMs = options.connectTimeoutMs ?? WS_CONNECT_TIMEOUT_MS;
   }
 
   get identity() {
@@ -110,7 +120,7 @@ export class SlackPersonalClient implements SlackAccountTransport {
   }
 
   async subscribePresence(userIds: string[]): Promise<void> {
-    if (this.ws?.readyState === WebSocket.OPEN) {
+    if (this.connected && this.ws?.readyState === WebSocket.OPEN) {
       this.ws.send(JSON.stringify({ type: "presence_sub", ids: userIds }));
     }
   }
@@ -193,6 +203,7 @@ export class SlackPersonalClient implements SlackAccountTransport {
 
     await new Promise<void>((resolve, reject) => {
       let settled = false;
+      let opened = false;
       const connectTimer = setTimeout(() => {
         if (settled) return;
         settled = true;
@@ -205,8 +216,12 @@ export class SlackPersonalClient implements SlackAccountTransport {
         } catch {
           // ignore
         }
-        reject(new Error("WebSocket connection timed out"));
-      }, WS_CONNECT_TIMEOUT_MS);
+        reject(
+          new Error(
+            opened ? "Timed out waiting for Slack RTM hello" : "WebSocket connection timed out",
+          ),
+        );
+      }, this.connectTimeoutMs);
 
       const finishResolve = () => {
         if (settled) return;
@@ -222,14 +237,17 @@ export class SlackPersonalClient implements SlackAccountTransport {
         reject(err);
       };
 
-      ws.addEventListener("open", () => {
+      // Slack RTM requires waiting for the server `hello` frame before sending client
+      // frames like `presence_sub`; sending immediately on `open` can be silently dropped.
+      const markReady = () => {
+        if (settled) return;
         if (this.ws !== ws || this.stopping) {
           try {
             ws.close(1000, "superseded");
           } catch {
             // ignore
           }
-          finishReject(new Error("WebSocket superseded before open"));
+          finishReject(new Error("WebSocket superseded before hello"));
           return;
         }
         this.connected = true;
@@ -242,11 +260,24 @@ export class SlackPersonalClient implements SlackAccountTransport {
         Promise.resolve(this.callbacks?.onConnected()).catch((error) => {
           console.error(`[slack:${this.accountId}] connection setup failed:`, error);
         });
+      };
+
+      ws.addEventListener("open", () => {
+        if (this.ws !== ws || this.stopping) {
+          try {
+            ws.close(1000, "superseded");
+          } catch {
+            // ignore
+          }
+          finishReject(new Error("WebSocket superseded before open"));
+          return;
+        }
+        opened = true;
       });
 
       ws.addEventListener("message", (event) => {
         if (this.ws !== ws) return;
-        this.handleWsFrame(String(event.data));
+        this.handleWsFrame(String(event.data), markReady);
       });
 
       ws.addEventListener("close", (event) => {
@@ -258,6 +289,7 @@ export class SlackPersonalClient implements SlackAccountTransport {
       ws.addEventListener("error", () => {
         if (!settled) {
           finishReject(new Error("WebSocket connection error"));
+          this.disconnect(ws, "WebSocket connection error", 4003);
           return;
         }
         this.disconnect(ws, "WebSocket error", 4003);
@@ -330,7 +362,7 @@ export class SlackPersonalClient implements SlackAccountTransport {
     }, delayMs);
   }
 
-  private handleWsFrame(rawText: string): void {
+  private handleWsFrame(rawText: string, onHello?: () => void): void {
     try {
       const parsed: unknown = JSON.parse(rawText);
       if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
@@ -338,7 +370,12 @@ export class SlackPersonalClient implements SlackAccountTransport {
       }
       const data = parsed as Record<string, unknown>;
       const type = String(data.type ?? "");
-      if (type === "pong" || type === "hello") {
+      if (type === "hello") {
+        this.lastPongAt = Date.now();
+        onHello?.();
+        return;
+      }
+      if (type === "pong") {
         this.lastPongAt = Date.now();
         return;
       }

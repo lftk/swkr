@@ -1,9 +1,16 @@
-import { SlackPersonalClient } from "../src/slack/client.ts";
+import { SlackPersonalClient, type SlackClientOptions } from "../src/slack/client.ts";
 
 export type RequestLog = { method: string; params: URLSearchParams };
+export interface LocalSlackOptions {
+  /** Automatically send Slack's initial `{ type: "hello" }` frame on WS open (default true). */
+  autoHello?: boolean;
+  clientOptions?: SlackClientOptions;
+}
 export function localSlack(
   handler?: (request: RequestLog) => Response | undefined | Promise<Response | undefined>,
+  options?: LocalSlackOptions,
 ) {
+  const autoHello = options?.autoHello ?? true;
   const requests: RequestLog[] = [];
   const userAgents: (string | null)[] = [];
   const frames: unknown[] = [];
@@ -33,6 +40,7 @@ export function localSlack(
     websocket: {
       open(ws) {
         sockets.add(ws);
+        if (autoHello) ws.send(JSON.stringify({ type: "hello" }));
       },
       close(ws) {
         sockets.delete(ws);
@@ -54,7 +62,7 @@ export function localSlack(
     frames,
     credentials,
     sockets,
-    client: new SlackPersonalClient(credentials),
+    client: new SlackPersonalClient(credentials, options?.clientOptions),
     send(frame: unknown) {
       for (const ws of sockets) ws.send(JSON.stringify(frame));
     },
