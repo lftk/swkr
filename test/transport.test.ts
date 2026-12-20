@@ -196,3 +196,79 @@ test("RTM forwards self messages before and after the postMessage response witho
     await close();
   }
 });
+
+test("presence_sub waits for RTM hello on initial connect and reconnect, ignoring duplicate hello", async () => {
+  const local = localSlack(undefined, { autoHello: false });
+  const repo = new SlackWorkersRepository(openDatabase(":memory:"));
+  const hub = new SlackHub(repo, { writeMinIntervalMs: 0 });
+  hub.registerAccount(local.client);
+  hub.openDevPresenceSession("dev");
+  await hub.setDevPresenceUsers("dev", "work", ["U1"]);
+
+  const started = hub.startAll();
+  try {
+    // WebSocket opens, but server has not sent `hello` yet.
+    await until(() => local.sockets.size === 1);
+    await hub.setDevPresenceUsers("dev", "work", ["U1", "U2"]);
+    await local.client.subscribePresence(["U_LEAK"]);
+    await Bun.sleep(50);
+    expect(local.client.isConnected()).toBe(false);
+    expect(local.frames).toEqual([]);
+
+    // Once Slack sends `hello`, client becomes connected and syncs the latest watch list.
+    local.send({ type: "hello" });
+    await started;
+    await until(() => local.frames.length === 1);
+    expect(local.client.isConnected()).toBe(true);
+    expect(local.frames).toEqual([{ type: "presence_sub", ids: ["U1", "U2"] }]);
+
+    // A stray duplicate `hello` on the same socket does not trigger a duplicate sync.
+    local.send({ type: "hello" });
+    await Bun.sleep(50);
+    expect(local.frames).toHaveLength(1);
+
+    // Trigger a reconnect via `goodbye`: new WS opens without `hello` yet.
+    const firstSocket = [...local.sockets][0]!;
+    local.send({ type: "goodbye" });
+    await until(() => local.requests.length >= 2 && local.sockets.size === 1 && !local.sockets.has(firstSocket));
+    await Bun.sleep(50);
+    expect(local.client.isConnected()).toBe(false);
+    expect(local.frames).toHaveLength(1);
+
+    // After the reconnected socket receives `hello`, presence_sub is re-sent once.
+    local.send({ type: "hello" });
+    await until(() => local.frames.length === 2);
+    expect(local.client.isConnected()).toBe(true);
+    expect(local.frames).toEqual([
+      { type: "presence_sub", ids: ["U1", "U2"] },
+      { type: "presence_sub", ids: ["U1", "U2"] },
+    ]);
+  } finally {
+    await hub.stopAll();
+    await started.catch(() => {});
+    await local.stop();
+    repo.db.close();
+  }
+});
+
+test("connectWs times out if WebSocket opens without receiving RTM hello", async () => {
+  const local = localSlack(undefined, {
+    autoHello: false,
+    clientOptions: { connectTimeoutMs: 120 },
+  });
+  try {
+    await expect(
+      local.client.start({
+        onEvent() {},
+        onConnected() {},
+        onDisconnected() {},
+        onAuthInvalid() {},
+      }),
+    ).rejects.toThrow("Timed out waiting for Slack RTM hello");
+    expect(local.client.isConnected()).toBe(false);
+    expect(local.frames).toEqual([]);
+  } finally {
+    await local.client.stop();
+    await local.stop();
+  }
+});
