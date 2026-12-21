@@ -42,6 +42,7 @@ export interface WorkerAiRuntimeDeps {
   } | null;
   runWithRpcSignal: <T>(signal: AbortSignal, fn: () => Promise<T>) => Promise<T>;
   markExternalEffect: () => Promise<void>;
+  resolveSlackAccount?: (requested?: string) => Promise<string>;
   slack: SlackBinding;
   stdioBridge: WorkerStdioBridge;
   logWarn: (message: string) => void;
@@ -510,6 +511,7 @@ export class WorkerAiRuntime implements AiBinding {
               scope: slackScope,
               eventAccountId: active.accountId,
               defaultAccount: this.deps.defaultAccount,
+              resolveAccount: this.deps.resolveSlackAccount,
             }),
           ),
           combinedSignal,

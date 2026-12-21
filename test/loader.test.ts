@@ -92,9 +92,19 @@ describe("Worker loading, configuration and hot reload", () => {
         "custom-main",
       );
       const memRepo = new SlackWorkersRepository(openDatabase(":memory:"));
+      const memHub = new SlackHub(memRepo);
+      memHub.registerAccount(
+        new SlackPersonalClient({
+          accountId: "work",
+          token: "mock",
+          cookieD: "mock",
+          teamId: "T1",
+          userId: "U1",
+        }),
+      );
       const deps = {
         repo: memRepo,
-        hub: new SlackHub(memRepo),
+        hub: memHub,
         timers: new TimerScheduler(memRepo),
       };
       const devHost = await BunWorkerHost.spawn(join(customMainDir, "bot.ts"), deps);
@@ -237,6 +247,103 @@ describe("Worker loading, configuration and hot reload", () => {
         signal: true,
       });
       await host.shutdown();
+    } finally {
+      repo.db.close();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("worker activation fails before init when no valid account is available, and defaults to first account when multiple exist", async () => {
+    const root = makeTempDir();
+    const repo = new SlackWorkersRepository(openDatabase(":memory:"));
+    try {
+      const entry = join(root, "require-account", "main.ts");
+      mkdirSync(join(root, "require-account"));
+      writeFileSync(
+        entry,
+        `export default {
+          async init(env, ctx) {
+            await env.kv.set("init_ran", { accountId: ctx.accountId, selfUserId: ctx.selfUserId });
+          },
+        };`,
+      );
+
+      // 1. 0 accounts -> fails before entering init()
+      const emptyDeps = { repo, hub: new SlackHub(repo), timers: new TimerScheduler(repo) };
+      await expect(BunWorkerHost.spawn(entry, emptyDeps)).rejects.toThrow(/No Slack accounts/);
+      expect(repo.kv.get("require-account", "init_ran")).toBeNull();
+
+      // 2. Account without selfUserId -> fails before entering init()
+      const unverifiedHub = new SlackHub(repo);
+      unverifiedHub.registerAccount(
+        new SlackPersonalClient({
+          accountId: "unverified",
+          token: "mock",
+          cookieD: "mock",
+        }),
+      );
+      await expect(
+        BunWorkerHost.spawn(entry, { repo, hub: unverifiedHub, timers: new TimerScheduler(repo) }),
+      ).rejects.toThrow(/verified selfUserId/);
+      expect(repo.kv.get("require-account", "init_ran")).toBeNull();
+
+      // 3. Invalid defaultAccount -> fails before entering init()
+      const multiHub = new SlackHub(repo);
+      multiHub.registerAccount(
+        new SlackPersonalClient({
+          accountId: "alpha",
+          token: "mock",
+          cookieD: "mock",
+          teamId: "T_A",
+          userId: "U_A",
+        }),
+      );
+      multiHub.registerAccount(
+        new SlackPersonalClient({
+          accountId: "beta",
+          token: "mock",
+          cookieD: "mock",
+          teamId: "T_B",
+          userId: "U_B",
+        }),
+      );
+      const missingDefaultDir = join(root, "missing-default");
+      mkdirSync(missingDefaultDir);
+      writeFileSync(
+        join(missingDefaultDir, "swkr.jsonc"),
+        JSON.stringify({ name: "missing-default", main: "main.ts", defaultAccount: "ghost" }),
+      );
+      writeFileSync(
+        join(missingDefaultDir, "main.ts"),
+        `export default {
+          async init(env) {
+            await env.kv.set("init_ran", true);
+          },
+        };`,
+      );
+      await expect(
+        BunWorkerHost.spawn(join(missingDefaultDir, "main.ts"), {
+          repo,
+          hub: multiHub,
+          timers: new TimerScheduler(repo),
+        }),
+      ).rejects.toThrow(/Slack account "ghost" is not registered/);
+      expect(repo.kv.get("missing-default", "init_ran")).toBeNull();
+
+      // 4. Multiple accounts without defaultAccount -> defaults to the first registered account
+      const host = await BunWorkerHost.spawn(entry, {
+        repo,
+        hub: multiHub,
+        timers: new TimerScheduler(repo),
+      });
+      try {
+        expect(repo.kv.get("require-account", "init_ran")).toEqual({
+          accountId: "alpha",
+          selfUserId: "U_A",
+        });
+      } finally {
+        await host.shutdown();
+      }
     } finally {
       repo.db.close();
       rmSync(root, { recursive: true, force: true });

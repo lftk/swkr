@@ -1,5 +1,6 @@
+import { isNonEmptyString } from "./account-selection.ts";
 import { isSlackEvent, type SlackFrame } from "./event.ts";
-import { SlackAuthError, SlackRateLimitError } from "./errors.ts";
+import { BlockedExecutionError, SlackAuthError, SlackRateLimitError } from "./errors.ts";
 
 export interface SlackCredentials {
   accountId: string;
@@ -18,6 +19,7 @@ interface SlackClientCallbacks {
   onConnected(): void | Promise<void>;
   onDisconnected(reason: string): void;
   onAuthInvalid(reason: string): void;
+  onIdentityVerified?(identity: { teamId?: string; userId: string }): void;
 }
 
 export interface SlackAccountTransport {
@@ -77,14 +79,18 @@ export class SlackPersonalClient implements SlackAccountTransport {
     private readonly credentials: SlackCredentials,
     options: SlackClientOptions = {},
   ) {
+    if (!isNonEmptyString(credentials.accountId)) {
+      throw new Error("Invalid Slack credentials: accountId must be a non-empty string.");
+    }
     this.accountId = credentials.accountId;
     this.apiBaseUrl = (credentials.apiBaseUrl ?? DEFAULT_API_BASE_URL).replace(/\/+$/, "");
     this.connectTimeoutMs = options.connectTimeoutMs ?? WS_CONNECT_TIMEOUT_MS;
+    this.selfUserId = this.identity?.userId ?? null;
   }
 
   get identity() {
     const { teamId, userId } = this.credentials;
-    return teamId && userId ? { teamId, userId } : undefined;
+    return isNonEmptyString(teamId) && isNonEmptyString(userId) ? { teamId, userId } : undefined;
   }
 
   getSelfUserId(): string | null {
@@ -130,11 +136,14 @@ export class SlackPersonalClient implements SlackAccountTransport {
     params: Record<string, unknown> = {},
   ): Promise<T> {
     const body = new URLSearchParams();
-    body.set("token", this.credentials.token);
     for (const [key, value] of Object.entries(params)) {
+      if (key === "token" && value !== undefined) {
+        throw new BlockedExecutionError('Slack API parameter "token" cannot be overridden');
+      }
       if (value === undefined || value === null) continue;
       body.set(key, typeof value === "object" ? JSON.stringify(value) : String(value));
     }
+    body.set("token", this.credentials.token);
 
     const res = await fetch(`${this.apiBaseUrl}/${method}`, {
       method: "POST",
@@ -183,17 +192,20 @@ export class SlackPersonalClient implements SlackAccountTransport {
     });
 
     if (this.stopping) return;
+    const rtmSelfId = isNonEmptyString(rtm.self?.id) ? rtm.self.id : undefined;
+    const rtmTeamId = isNonEmptyString(rtm.team?.id) ? rtm.team.id : undefined;
+    if (!rtmSelfId) {
+      throw new Error("Slack rtm.connect did not return a valid self.id");
+    }
     if (
       this.identity &&
-      ((rtm.self?.id && this.identity.userId !== rtm.self.id) ||
-        (rtm.team?.id && this.identity.teamId !== rtm.team.id))
+      (this.identity.userId !== rtmSelfId || (rtmTeamId && this.identity.teamId !== rtmTeamId))
     ) {
       this.callbacks?.onAuthInvalid("identity_changed");
       throw new SlackAuthError("identity_changed");
     }
-    if (rtm.self?.id) {
-      this.selfUserId = rtm.self.id;
-    }
+    this.callbacks?.onIdentityVerified?.({ teamId: rtmTeamId, userId: rtmSelfId });
+    this.selfUserId = rtmSelfId;
 
     // Bun's WebSocket constructor accepts a `{ headers }` init object as the 2nd argument.
     const ws = new WebSocket(rtm.url, {

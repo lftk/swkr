@@ -1,8 +1,9 @@
 import type { LiveEvent } from "../slack/event.ts";
 import { hc } from "hono/client";
 import { existsSync } from "node:fs";
-import type { SlackAccountInfo } from "../sdk/index.ts";
-import { BlockedExecutionError, SlackRateLimitError } from "../slack/errors.ts";
+import { isValidLiveEvent } from "../slack/account-selection.ts";
+import { BlockedExecutionError, SlackAuthError, SlackRateLimitError } from "../slack/errors.ts";
+import type { AccountRuntimeStatus } from "../slack/hub.ts";
 import type { WorkerLogRow } from "../storage/repository.ts";
 import type { DaemonIpcApp } from "./ipc-server.ts";
 import type {
@@ -178,12 +179,12 @@ export class DaemonIpcClient {
     return true;
   }
 
-  async getDevAccounts(): Promise<SlackAccountInfo[]> {
+  async getDevAccounts(): Promise<AccountRuntimeStatus[]> {
     const res = await this.rpc.dev.accounts.$get(undefined, {
       init: { signal: AbortSignal.timeout(5_000) },
     });
     if (!res.ok) throw new Error(`Failed to fetch daemon accounts: ${res.status}`);
-    const body = (await res.json()) as { accounts: SlackAccountInfo[] };
+    const body = (await res.json()) as { accounts: AccountRuntimeStatus[] };
     return body.accounts;
   }
 
@@ -236,7 +237,18 @@ export class DaemonIpcClient {
       { json: { sessionId, accountId, users } },
       { init: { signal: AbortSignal.timeout(5_000) } },
     );
-    if (!res.ok) throw new Error(`Failed to sync dev presence: ${res.status}`);
+    if (!res.ok) {
+      let body: { error?: string; errorCode?: string; authCode?: string } | undefined;
+      try {
+        body = (await res.json()) as { error?: string; errorCode?: string; authCode?: string };
+      } catch {
+        // ignore non-JSON body
+      }
+      if (body?.errorCode === "AUTH_INVALID") {
+        throw new SlackAuthError(body.authCode ?? "invalid_auth", body.error);
+      }
+      throw new Error(body?.error ?? `Failed to sync dev presence: ${res.status}`);
+    }
   }
 
   async clearDevPresence(sessionId: string): Promise<void> {
@@ -268,7 +280,15 @@ export class DaemonIpcClient {
     }
     if (!res.ok || !res.body) return false;
     await onReady?.();
-    await readNdjsonStream<LiveEvent>(res.body, onEvent);
+    await readNdjsonStream<unknown>(res.body, (row) => {
+      if (!isValidLiveEvent(row)) {
+        console.error(
+          "[swkr dev] dropping invalid Slack event from daemon (missing accountId, selfUserId, or event.type). Run `swkr restart` if the daemon is outdated.",
+        );
+        return;
+      }
+      onEvent(row);
+    });
     return true;
   }
 

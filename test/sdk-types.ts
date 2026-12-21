@@ -3,7 +3,17 @@ import { z } from "zod";
 import type { AiJsonSchema, AiToolDefinition, SlackWorker } from "../src/sdk/index.ts";
 
 export default {
+  async init(_env, ctx) {
+    const accountId: string = ctx.accountId;
+    const selfUserId: string = ctx.selfUserId;
+    void [accountId, selfUserId];
+    // @ts-expect-error init context metadata is read-only
+    ctx.selfUserId = "U1";
+  },
   async slack(event, env, ctx) {
+    const eventAccountId: string = ctx.accountId;
+    const eventSelfUserId: string = ctx.selfUserId;
+    void [eventAccountId, eventSelfUserId];
     if (event.type === "private_rtm") {
       await env.kv.set("id", event.private_id);
     } else if (event.type === "presence_change") {
@@ -305,9 +315,16 @@ export default {
     // @ts-expect-error generateObject is not part of AiBinding
     void env.ai.generateObject;
   },
+  async timer(_timer, _env, ctx) {
+    const accountId: string = ctx.accountId;
+    const selfUserId: string = ctx.selfUserId;
+    void [accountId, selfUserId];
+    // @ts-expect-error timer context metadata is read-only
+    ctx.accountId = "other";
+  },
   async scheduled(_controller, _env, ctx) {
-    const accountId: string | null = ctx.accountId;
-    const selfUserId: string | null = ctx.selfUserId;
+    const accountId: string = ctx.accountId;
+    const selfUserId: string = ctx.selfUserId;
     void accountId;
     void selfUserId;
     // @ts-expect-error scheduled context metadata is read-only
@@ -315,8 +332,8 @@ export default {
   },
   async fetch(request, env, ctx) {
     const method: string = request.method;
-    const accountId: string | null = ctx.accountId;
-    const selfUserId: string | null = ctx.selfUserId;
+    const accountId: string = ctx.accountId;
+    const selfUserId: string = ctx.selfUserId;
     const aborted: boolean = ctx.signal.aborted;
     ctx.waitUntil(env.kv.set("last_fetch", { method, accountId, selfUserId, aborted }));
     // @ts-expect-error fetch context metadata is read-only

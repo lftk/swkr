@@ -2,8 +2,6 @@ import systemPrompt from "./prompt.md" with { type: "text" };
 
 export default {
   async scheduled(_controller, env, ctx) {
-    if (!ctx.selfUserId) return;
-
     const markAsRead = env.vars.MARK_AS_READ === "true";
     const maxChannels = Number.parseInt(env.vars.MAX_CHANNELS ?? "", 10);
     const dm = await env.slack.conversations.open({ users: ctx.selfUserId });

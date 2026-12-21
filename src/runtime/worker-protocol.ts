@@ -22,6 +22,7 @@ export interface DbBatchStatement {
 
 export interface EnvRpcMap {
   "slack.listAccounts": { args: []; result: SlackAccountInfo[] };
+  "slack.resolveAccount": { args: [requested?: string]; result: string };
   "slack.apiCall": {
     args: [accountId: string | undefined, method: string, params?: Record<string, unknown>];
     result: unknown;
@@ -57,26 +58,26 @@ export interface SerializedFetchRequest {
 }
 
 export type HostCallPayload =
-  | { type: "init"; accountId: string | null; selfUserId: string | null }
+  | { type: "init"; accountId: string; selfUserId: string }
   | ({ type: "dispatch_event" } & LiveEvent)
   | {
       type: "dispatch_timer";
       timer: SlackTimerEvent;
-      accountId: string | null;
-      selfUserId: string | null;
+      accountId: string;
+      selfUserId: string;
     }
   | {
       type: "dispatch_cron";
       expression: string;
       scheduledTime: number;
-      accountId: string | null;
-      selfUserId: string | null;
+      accountId: string;
+      selfUserId: string;
     }
   | {
       type: "dispatch_fetch";
       request: SerializedFetchRequest;
-      accountId: string | null;
-      selfUserId: string | null;
+      accountId: string;
+      selfUserId: string;
     }
   | { type: "shutdown"; reason?: WorkerShutdownReason; timeoutMs?: number };
 

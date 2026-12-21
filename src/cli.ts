@@ -142,6 +142,17 @@ function handleNew({ args, flags }: CommandArgs): void {
   console.log(`  swkr install          # Install the Worker in ~/.swkr/workers/${res.workerName}`);
 }
 
+function assertAccountCtxCapability(
+  health: { pid: number; capabilities?: string[] } | null | undefined,
+  action: string,
+): void {
+  if (health && !(health.capabilities ?? []).includes("account-ctx-v1")) {
+    throw new Error(
+      `Running daemon (pid=${health.pid}) does not support required account context semantics (missing capability "account-ctx-v1"). Run "swkr restart" before ${action}.`,
+    );
+  }
+}
+
 async function handleInstall({ args, flags }: CommandArgs): Promise<void> {
   const sourceArg = args[0] ?? process.cwd();
   const config = loadConfig();
@@ -184,10 +195,14 @@ async function handleInstall({ args, flags }: CommandArgs): Promise<void> {
           `Running daemon (pid=${before.pid}) does not support HTTP fetch Workers (missing capability "fetch-v1"). Run "swkr restart" before installing.`,
         );
       }
+      assertAccountCtxCapability(before, "installing");
     },
   });
   const health = await ipc.health(true);
-  if (health?.pid !== before?.pid) checkDaemonVersion(health);
+  if (health?.pid !== before?.pid) {
+    checkDaemonVersion(health);
+    assertAccountCtxCapability(health, "activating");
+  }
   printInstallSuccess(res);
   const start = flags.has("--start");
   if (start && health?.state !== "ready") await startDaemon(config);
@@ -220,7 +235,9 @@ function printInstallSuccess(res: InstallResult): void {
   }
   console.log(
     "  write as:    " +
-      (res.manifest.defaultAccount ?? "event account / explicit account if multiple"),
+      (res.manifest.defaultAccount
+        ? `event account (fallback: ${res.manifest.defaultAccount})`
+        : "event account (fallback: first valid account)"),
   );
   if (res.manifest.scheduledCrons.length > 0) {
     console.log(`  scheduled:   ${res.manifest.scheduledCrons.join(", ")}`);
@@ -376,8 +393,12 @@ async function handleWorkerCommand({ name: cmd, args }: CommandArgs) {
     if (!live) {
       throw new Error("Daemon is not running. Start it with swkr start before reloading.");
     }
+    assertAccountCtxCapability(live.health, "reloading");
     await activate(ipc, name, { requireDaemon: true, force: true });
     return;
+  }
+  if (cmd === "enable") {
+    assertAccountCtxCapability(live?.health, "enabling");
   }
   await withRepo(async (repo) => {
     if (cmd === "disable") {

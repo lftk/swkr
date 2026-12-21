@@ -1,5 +1,4 @@
 import { existsSync } from "node:fs";
-import type { SlackAccountInfo } from "../sdk/index.ts";
 import { createWorkerLoader } from "../container.ts";
 import { loadGlobalAiConfig, type SwkrConfig } from "../config.ts";
 import { DaemonIpcClient } from "../daemon/ipc-client.ts";
@@ -7,8 +6,18 @@ import { CronScheduler } from "../runtime/cron.ts";
 import { EventDispatcher } from "../runtime/dispatcher.ts";
 import { formatWorkerFetchUrl, WorkerHttpServer } from "../runtime/http-server.ts";
 import { TimerScheduler } from "../runtime/timers.ts";
+import {
+  isSelectableAccount,
+  isValidLiveEvent,
+  selectExecutionAccount,
+  type ResolvedAccountContext,
+} from "../slack/account-selection.ts";
 import { BlockedExecutionError } from "../slack/errors.ts";
-import { type ApiCallOptions, type SlackHubSurface } from "../slack/hub.ts";
+import {
+  type AccountRuntimeStatus,
+  type ApiCallOptions,
+  type SlackHubSurface,
+} from "../slack/hub.ts";
 import { PresenceSubscriptions } from "../slack/presence.ts";
 import { classifySlackMethod, getBlockedMethodReason } from "../slack/method-policy.ts";
 import { openDatabase } from "../storage/db.ts";
@@ -21,43 +30,58 @@ const DEV_ACCOUNT_REFRESH_MS = 10_000;
 // Web API calls and presence share the daemon connection. Worker state stays local.
 class DaemonSlackProxy implements SlackHubSurface {
   readonly presence = new PresenceSubscriptions();
+  private refreshSeq = 0;
+  private latestAppliedSeq = 0;
 
   constructor(
     private readonly ipc: DaemonIpcClient,
-    private accounts: SlackAccountInfo[],
+    private accounts: AccountRuntimeStatus[],
   ) {}
 
-  async refreshAccounts(): Promise<SlackAccountInfo[]> {
+  async refreshAccounts(opts: { strict?: boolean } = {}): Promise<AccountRuntimeStatus[]> {
+    const seq = ++this.refreshSeq;
     try {
-      this.accounts = await this.ipc.getDevAccounts();
-    } catch {
-      // keep last known snapshot if daemon is momentarily busy
-    }
-    return this.accounts;
-  }
-
-  async listAccounts(): Promise<SlackAccountInfo[]> {
-    return this.refreshAccounts();
-  }
-
-  resolveAccountId(requested?: string, fallback?: string, writing = false): string {
-    const candidate = requested ?? fallback;
-    if (candidate) {
-      if (!this.accounts.some((a) => a.accountId === candidate)) {
-        throw new Error(`Slack account "${candidate}" is not registered in daemon`);
+      const latest = await this.ipc.getDevAccounts();
+      if (seq > this.latestAppliedSeq) {
+        this.latestAppliedSeq = seq;
+        this.accounts = latest;
       }
-      return candidate;
+      return this.accounts;
+    } catch (err) {
+      if (opts.strict) throw err;
+      // keep last known snapshot if daemon is momentarily busy for non-critical status reads
+      return this.accounts;
     }
-    if (writing && this.accounts.length > 1) {
-      throw new BlockedExecutionError(
-        "Select env.slack.account(id) or defaultAccount for writes outside events",
+  }
+
+  async listAccounts(): Promise<AccountRuntimeStatus[]> {
+    return this.refreshAccounts({ strict: false });
+  }
+
+  hasVerifiedAccount(accountId: string, selfUserId: string): boolean {
+    const account = this.accounts.find((a) => a.accountId === accountId);
+    return Boolean(account && isSelectableAccount(account) && account.selfUserId === selfUserId);
+  }
+
+  async resolveExecutionAccount(
+    requested?: string,
+    fallback?: string,
+  ): Promise<ResolvedAccountContext> {
+    const accounts = await this.refreshAccounts({ strict: true });
+    return selectExecutionAccount(accounts, { requested, fallback });
+  }
+
+  resolveAccountId(requested?: string, fallback?: string): string {
+    return selectExecutionAccount(this.accounts, { requested, fallback }).accountId;
+  }
+
+  assertEventIdentity(accountId: string, selfUserId: string): void {
+    const resolved = selectExecutionAccount(this.accounts, { requested: accountId });
+    if (resolved.selfUserId !== selfUserId) {
+      throw new Error(
+        `Slack event selfUserId "${selfUserId}" does not match account "${accountId}" (${resolved.selfUserId}).`,
       );
     }
-    const first = this.accounts[0]?.accountId;
-    if (!first) {
-      throw new Error("No Slack accounts are registered in daemon");
-    }
-    return first;
   }
 
   async callApi(
@@ -69,6 +93,9 @@ class DaemonSlackProxy implements SlackHubSurface {
     const blockedReason = getBlockedMethodReason(method);
     if (blockedReason) {
       throw new BlockedExecutionError(blockedReason);
+    }
+    if (Object.prototype.hasOwnProperty.call(params, "token") && params.token !== undefined) {
+      throw new BlockedExecutionError('Slack API parameter "token" cannot be overridden');
     }
 
     opts.signal?.throwIfAborted();
@@ -103,6 +130,11 @@ export async function runDevSession(
   if (!health) {
     throw new Error(
       `Daemon is not running on ${baseConfig.socketPath}. Start it with "swkr start" first.`,
+    );
+  }
+  if (!(health.capabilities ?? []).includes("account-ctx-v1")) {
+    throw new Error(
+      `Running daemon (pid=${health.pid}) does not support required account context semantics (missing capability "account-ctx-v1"). Run "swkr restart" first.`,
     );
   }
 
@@ -223,9 +255,34 @@ export async function runDevSession(
     accountRefreshTimer = setInterval(() => {
       void proxy.refreshAccounts();
     }, DEV_ACCOUNT_REFRESH_MS);
+    let eventDispatchChain: Promise<void> = Promise.resolve();
+    const enqueueDevEvent = (input: unknown) => {
+      if (!isValidLiveEvent(input)) return;
+      eventDispatchChain = eventDispatchChain
+        .then(async () => {
+          if (shuttingDown) return;
+          if (!proxy.hasVerifiedAccount(input.accountId, input.selfUserId)) {
+            try {
+              await proxy.refreshAccounts({ strict: true });
+            } catch {
+              return;
+            }
+          }
+          if (!proxy.hasVerifiedAccount(input.accountId, input.selfUserId)) {
+            console.error(
+              `[swkr dev] dropping event for account "${input.accountId}": identity does not match verified daemon account.`,
+            );
+            return;
+          }
+          dispatcher.dispatch(input);
+        })
+        .catch((err) => {
+          console.error("[swkr dev] event dispatch error:", err);
+        });
+    };
     const streamed = await ipc.streamDevEvents(
       { sessionId, signal: streamAbort.signal },
-      (input) => dispatcher.dispatch(input),
+      (input) => enqueueDevEvent(input),
       async () => {
         await proxy.presence.connect((accountId, users) =>
           ipc.syncDevPresence(sessionId, accountId, users),

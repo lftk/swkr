@@ -39,7 +39,7 @@ The default handler timeout is 60 seconds and can be customized per Worker via `
 
 ## Slack access
 
-- **Routing** follows explicit `env.slack.account(id)`, the event account, then `defaultAccount`. Multi-account writes require a selection. All accounts contribute incoming events.
+- **Routing** follows explicit `env.slack.account(id)`, then the current call's resolved account (`ctx.accountId`: the event account for `slack()`, or `defaultAccount` / the first valid registered account with verified `selfUserId` and non-invalid auth for `init`/`timer`/`scheduled`/`fetch`). Explicit empty/invalid account IDs, invalid/unregistered `defaultAccount`, or missing valid accounts fail fast before `init`, and a call stays pinned to its resolved account for its entire lifetime (including abort handlers and `env.ai` `slackTools`). Unscoped `listWatchedPresence()` outside `slack()` intentionally lists all accounts watched by the Worker instance. All accounts contribute incoming events.
 - **Web API** calls use `@slack/web-api` types and travel through host RPC. Invalid method names are rejected by the host.
 - **Reads** share an in-flight request for identical account, method and parameters. Later calls fetch fresh data. Rate limits apply per account and method.
 - **Writes** use a [queue](../src/slack/rate-limit.ts) per account with 250 ms default spacing. The queue retries HTTP 429 responses up to three times within the call’s wait budget.

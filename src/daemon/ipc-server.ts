@@ -5,7 +5,11 @@ import { chmodSync, lstatSync, mkdirSync, rmSync } from "node:fs";
 import { dirname } from "node:path";
 import * as v from "valibot";
 import type { SlackWorkersContainer } from "../container.ts";
-import { isBlockedExecutionError, isSlackRateLimitError } from "../slack/errors.ts";
+import {
+  isBlockedExecutionError,
+  isSlackRateLimitError,
+  SlackAuthError,
+} from "../slack/errors.ts";
 import { canonicalizeFsPath } from "../worker-config.ts";
 import { DaemonIpcClient } from "./ipc-client.ts";
 import {
@@ -227,8 +231,20 @@ function createDaemonIpcApp(ctx: {
     })
     .post("/dev/presence/sync", vJson(DevPresenceSyncSchema), async (c) => {
       const body = c.req.valid("json");
-      await opts.container.hub.setDevPresenceUsers(body.sessionId, body.accountId, body.users);
-      return c.json({ ok: true as const });
+      try {
+        await opts.container.hub.setDevPresenceUsers(body.sessionId, body.accountId, body.users);
+        return c.json({ ok: true as const });
+      } catch (err) {
+        return c.json(
+          {
+            ok: false as const,
+            error: err instanceof Error ? err.message : String(err),
+            errorCode: err instanceof SlackAuthError ? "AUTH_INVALID" : undefined,
+            authCode: err instanceof SlackAuthError ? err.code : undefined,
+          },
+          400,
+        );
+      }
     })
     .post("/dev/presence/clear", vJson(DevPresenceClearSchema), async (c) => {
       const body = c.req.valid("json");

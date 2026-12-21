@@ -5,6 +5,7 @@ import type {
   SlackAccountClient,
   SlackBinding,
 } from "../sdk/index.ts";
+import { isNonEmptyString, selectExecutionAccount } from "../slack/account-selection.ts";
 
 export interface BuiltinSlackToolEntry {
   modelToolName: string;
@@ -44,21 +45,30 @@ async function resolveFixedAccountId(
   explicitAccountId: string | undefined,
   eventAccountId: string | undefined,
   defaultAccount: string | undefined,
+  resolveAccount?: (requested?: string) => Promise<string>,
 ): Promise<string> {
-  const candidate = explicitAccountId ?? eventAccountId ?? defaultAccount;
-  const accounts = await slack.listAccounts();
-  if (candidate) {
-    if (!accounts.some((a) => a.accountId === candidate)) {
-      throw new Error(`Configured slackTools account "${candidate}" is not registered.`);
+  if (explicitAccountId !== undefined) {
+    if (!isNonEmptyString(explicitAccountId)) {
+      throw new Error("Invalid slackTools.accountId: expected a non-empty string.");
     }
-    return candidate;
+    if (resolveAccount) {
+      return await resolveAccount(explicitAccountId);
+    }
+    const accounts = await slack.listAccounts();
+    return selectExecutionAccount(accounts, { requested: explicitAccountId }).accountId;
   }
-  if (accounts.length === 1) {
-    return accounts[0]!.accountId;
+  if (eventAccountId !== undefined) {
+    if (resolveAccount) {
+      return await resolveAccount(eventAccountId);
+    }
+    const accounts = await slack.listAccounts();
+    return selectExecutionAccount(accounts, { requested: eventAccountId }).accountId;
   }
-  throw new Error(
-    "slackTools requires a unique fixed accountId (set slackTools.accountId, defaultAccount, or run inside a Slack event handler) when multiple accounts exist.",
-  );
+  if (resolveAccount) {
+    return await resolveAccount(defaultAccount);
+  }
+  const accounts = await slack.listAccounts();
+  return selectExecutionAccount(accounts, { fallback: defaultAccount }).accountId;
 }
 
 export async function buildScopedSlackTools(params: {
@@ -66,14 +76,16 @@ export async function buildScopedSlackTools(params: {
   scope: AiSlackToolsScope;
   eventAccountId?: string;
   defaultAccount?: string;
+  resolveAccount?: (requested?: string) => Promise<string>;
 }): Promise<BuiltinSlackToolEntry[]> {
-  const { slack, scope, eventAccountId, defaultAccount } = params;
+  const { slack, scope, eventAccountId, defaultAccount, resolveAccount } = params;
 
   const accountId = await resolveFixedAccountId(
     slack,
     scope.accountId,
     eventAccountId,
     defaultAccount,
+    resolveAccount,
   );
   const client: SlackAccountClient = slack.account(accountId);
   // Explicit empty array (`channels: []`) means ZERO channels authorized; only `undefined` is unrestricted.
