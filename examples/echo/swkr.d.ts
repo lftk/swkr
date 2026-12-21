@@ -48,12 +48,12 @@ interface SlackExecutionContext {
   /** Aborted when the handler times out or the Worker is shutting down. */
   readonly signal: AbortSignal;
   /**
-   * Resolved Slack account ID (`defaultAccount` or sole connected account for `init`/`timer`/`scheduled`,
-   * always present for `slack` events). `null` when multiple accounts exist with no `defaultAccount`.
+   * Resolved Slack account ID (`defaultAccount` or the first valid registered account for
+   * `init`/`timer`/`scheduled`/`fetch`, or the originating account for `slack` events).
    */
-  readonly accountId: string | null;
-  /** Self user ID for the resolved account, or `null` when unavailable or ambiguous. */
-  readonly selfUserId: string | null;
+  readonly accountId: string;
+  /** Self user ID for the resolved account. */
+  readonly selfUserId: string;
 }
 
 interface RetryPolicy {
@@ -65,7 +65,7 @@ interface RetryPolicy {
 
 interface SlackEventContext extends SlackExecutionContext {
   readonly accountId: string;
-  readonly selfUserId: string | null;
+  readonly selfUserId: string;
 }
 
 interface PresenceWatch {
@@ -658,7 +658,7 @@ interface SlackWorkerConfig {
     crons?: string[];
   };
   retry?: RetryPolicy;
-  /** Handler timeout in milliseconds for `slack`, `timer`, and `scheduled` calls (default 60000). */
+  /** Handler timeout in milliseconds for `slack`, `timer`, `scheduled`, and `fetch` calls (default 60000). */
   timeoutMs?: number;
   /** Optional AI provider, skill, and MCP server configuration for `env.ai`. */
   ai?: AiWorkerConfig;
@@ -687,6 +687,11 @@ interface SlackWorker<Extra extends { type: string } = never> {
     env: SlackWorkerEnv,
     ctx: SlackExecutionContext,
   ): Promise<void> | void;
+  fetch?(
+    request: Request,
+    env: SlackWorkerEnv,
+    ctx: SlackExecutionContext,
+  ): Promise<Response> | Response;
   init?(env: SlackWorkerEnv, ctx: SlackExecutionContext): Promise<void> | void;
   shutdown?(env: SlackWorkerEnv, ctx: WorkerShutdownContext): Promise<void> | void;
 }
@@ -697,6 +702,11 @@ declare module "*.md" {
 }
 
 declare module "*.txt" {
+  const content: string;
+  export default content;
+}
+
+declare module "*.html" {
   const content: string;
   export default content;
 }

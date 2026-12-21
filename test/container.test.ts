@@ -461,17 +461,46 @@ test("Echo replies once on the configured account and channel, even with two lis
   const source = await Bun.file(join(import.meta.dir, "../examples/echo/main.ts")).text();
   add("echo", source, { vars: { ACCOUNT: "work", CHANNEL: "C" } });
   add("unconfigured", source);
-  const work = localSlack();
-  const other = localSlack();
+  let workPort = 0;
+  const work = localSlack((req) =>
+    req.method === "rtm.connect"
+      ? Response.json({
+          ok: true,
+          self: { id: "A" },
+          team: { id: "T_WORK" },
+          url: `ws://127.0.0.1:${workPort}/ws`,
+        })
+      : undefined,
+  );
+  workPort = Number(new URL(work.credentials.apiBaseUrl).port);
+  let otherPort = 0;
+  const other = localSlack((req) =>
+    req.method === "rtm.connect"
+      ? Response.json({
+          ok: true,
+          self: { id: "B" },
+          team: { id: "T_OTHER" },
+          url: `ws://127.0.0.1:${otherPort}/ws`,
+        })
+      : undefined,
+  );
+  otherPort = Number(new URL(other.credentials.apiBaseUrl).port);
   const container = new SlackWorkersContainer({
     config,
-    clients: [work.client, new SlackPersonalClient({ ...other.credentials, accountId: "other" })],
+    clients: [
+      new SlackPersonalClient({ ...work.credentials, teamId: "T_WORK", userId: "A" }),
+      new SlackPersonalClient({
+        ...other.credentials,
+        accountId: "other",
+        teamId: "T_OTHER",
+        userId: "B",
+      }),
+    ],
   });
   try {
     await container.start();
     const event = { type: "message", channel: "C", user: "B", text: "Hi", thread_ts: "1" };
     for (const worker of container.loader.listWorkers()) {
-      await worker.dispatchEvent({ accountId: "work", selfUserId: null, event });
       await worker.dispatchEvent({
         accountId: "work",
         selfUserId: "A",
@@ -567,7 +596,7 @@ test("unexpected Worker thread exit rejects pending calls and clears presence wa
     await expect(
       worker.dispatchEvent({
         accountId: "work",
-        selfUserId: "U1",
+        selfUserId: "U",
         event: { type: "message", channel: "C1", text: "boom" },
       }),
     ).rejects.toThrow(/exited unexpectedly/);
@@ -575,7 +604,7 @@ test("unexpected Worker thread exit rejects pending calls and clears presence wa
     await expect(
       worker.dispatchEvent({
         accountId: "work",
-        selfUserId: "U1",
+        selfUserId: "U",
         event: { type: "message", channel: "C1", text: "after" },
       }),
     ).rejects.toThrow(/closed/);

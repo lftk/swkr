@@ -30,8 +30,13 @@ import type {
 
 declare var self: Worker;
 
+interface ActiveCallAccount {
+  accountId: string;
+  isEvent: boolean;
+}
+
 const callContext = new AsyncLocalStorage<string>();
-const accountContext = new AsyncLocalStorage<string>();
+const executionAccountContext = new AsyncLocalStorage<ActiveCallAccount>();
 const rpcSignalContext = new AsyncLocalStorage<AbortSignal>();
 
 let loadedWorker: SlackWorker<SlackFrame> | null = null;
@@ -59,6 +64,8 @@ interface ActiveFetchReqStream {
 
 const backgroundTasks = new Set<Promise<unknown>>();
 const activeAborts = new Map<string, AbortController>();
+const activeCallAccounts = new Map<string, ActiveCallAccount>();
+const activeCallReleaseOnCancel = new Map<string, () => void>();
 const activeFetchReqStreams = new Map<string, ActiveFetchReqStream>();
 const activeFetchResPulls = new Map<string, () => void>();
 const activeFetchResCancels = new Map<string, () => void>();
@@ -462,12 +469,15 @@ function getOrLoadAiRuntime(slack: SlackBinding): Promise<WorkerAiRuntime> {
           return {
             callId,
             signal: controller.signal,
-            accountId: accountContext.getStore(),
+            accountId:
+              executionAccountContext.getStore()?.accountId ??
+              activeCallAccounts.get(callId)?.accountId,
           };
         },
         runWithRpcSignal: <T>(signal: AbortSignal, fn: () => Promise<T>) =>
           rpcSignalContext.run(signal, fn),
         markExternalEffect: () => callHost("runtime.markExternalEffect", []),
+        resolveSlackAccount: (requested?: string) => callHost("slack.resolveAccount", [requested]),
         slack,
         stdioBridge: workerStdioBridge,
         logWarn: (message) => {
@@ -509,18 +519,34 @@ function createAiBinding(slack: SlackBinding): AiBinding {
 
 function createExecutionContext(
   callId: string,
-  meta: { accountId: string | null; selfUserId: string | null },
+  meta: { accountId: string; selfUserId: string; isEvent?: boolean },
   onAllSettled?: () => void,
 ): { ctx: SlackExecutionContext; done: () => void; releaseAbortIfIdle: () => void } {
   const controller = new AbortController();
+  const callAccount: ActiveCallAccount = {
+    accountId: meta.accountId,
+    isEvent: Boolean(meta.isEvent),
+  };
   activeAborts.set(callId, controller);
+  activeCallAccounts.set(callId, callAccount);
   let finished = false;
+  let releaseRequested = false;
+  let settled = false;
   let pending = 0;
 
+  const cleanupCallState = () => {
+    activeAborts.delete(callId);
+    activeCallAccounts.delete(callId);
+    activeCallReleaseOnCancel.delete(callId);
+  };
+
   const finalizeIfDone = () => {
-    if (finished && pending === 0) {
-      activeAborts.delete(callId);
-      onAllSettled?.();
+    if ((finished || releaseRequested) && pending === 0) {
+      cleanupCallState();
+      if (finished && !settled) {
+        settled = true;
+        onAllSettled?.();
+      }
     }
   };
 
@@ -556,19 +582,28 @@ function createExecutionContext(
       finalizeIfDone();
     },
     releaseAbortIfIdle: () => {
+      releaseRequested = true;
       if (pending === 0) {
-        activeAborts.delete(callId);
+        cleanupCallState();
       }
     },
   };
 }
 
 function createSlackAccountProxy(explicitAccountId?: string): SlackAccountClient {
-  const resolveAccountId = () => explicitAccountId ?? accountContext.getStore();
+  const resolveTargetAccountId = () =>
+    explicitAccountId !== undefined
+      ? explicitAccountId
+      : executionAccountContext.getStore()?.accountId;
+  const resolveListPresenceAccountId = () => {
+    if (explicitAccountId !== undefined) return explicitAccountId;
+    const current = executionAccountContext.getStore();
+    return current?.isEvent ? current.accountId : undefined;
+  };
 
   const buildProxy = (path: string[]): unknown => {
     const callable = (params?: Record<string, unknown>) =>
-      callHost("slack.apiCall", [resolveAccountId(), path.join("."), params ?? {}]);
+      callHost("slack.apiCall", [resolveTargetAccountId(), path.join("."), params ?? {}]);
 
     return new Proxy(callable, {
       get(_target, prop) {
@@ -578,18 +613,18 @@ function createSlackAccountProxy(explicitAccountId?: string): SlackAccountClient
         if (path.length === 0) {
           if (prop === "apiCall") {
             return (method: string, params?: Record<string, unknown>) =>
-              callHost("slack.apiCall", [resolveAccountId(), method, params ?? {}]);
+              callHost("slack.apiCall", [resolveTargetAccountId(), method, params ?? {}]);
           }
           if (prop === "watchPresence") {
             return (userId: string) =>
-              callHost("slack.watchPresence", [resolveAccountId(), userId]);
+              callHost("slack.watchPresence", [resolveTargetAccountId(), userId]);
           }
           if (prop === "unwatchPresence") {
             return (userId: string) =>
-              callHost("slack.unwatchPresence", [resolveAccountId(), userId]);
+              callHost("slack.unwatchPresence", [resolveTargetAccountId(), userId]);
           }
           if (prop === "listWatchedPresence") {
-            return () => callHost("slack.listWatchedPresence", [resolveAccountId()]);
+            return () => callHost("slack.listWatchedPresence", [resolveListPresenceAccountId()]);
           }
         }
 
@@ -609,7 +644,12 @@ function createSlackBinding(): SlackBinding {
       if (typeof prop !== "string") return undefined;
       if (prop === "then" || prop === "toJSON") return undefined;
       if (prop === "account") {
-        return (accountId: string) => createSlackAccountProxy(accountId);
+        return (accountId: string) => {
+          if (typeof accountId !== "string" || accountId.trim().length === 0) {
+            throw new Error("Invalid Slack account ID: expected a non-empty string.");
+          }
+          return createSlackAccountProxy(accountId);
+        };
       }
       if (prop === "listAccounts") {
         return () => callHost("slack.listAccounts", []);
@@ -791,21 +831,35 @@ async function runCall(callId: string, fn: () => Promise<void> | void): Promise<
   }
 }
 
+function runWithCallContext<T>(callId: string, fn: () => T): T {
+  const account = activeCallAccounts.get(callId);
+  return callContext.run(callId, () =>
+    account ? executionAccountContext.run(account, fn) : fn(),
+  );
+}
+
 async function runHandlerCall(
   callId: string,
-  meta: { accountId: string | null; selfUserId: string | null },
+  meta: { accountId: string; selfUserId: string; isEvent?: boolean },
   fn: (
     worker: SlackWorker<SlackFrame>,
     env: SlackWorkerEnv,
     ctx: SlackExecutionContext,
   ) => Promise<void> | void,
 ): Promise<void> {
-  const { ctx, done } = createExecutionContext(callId, meta);
+  const { ctx, done, releaseAbortIfIdle } = createExecutionContext(callId, meta);
+  activeCallReleaseOnCancel.set(callId, releaseAbortIfIdle);
+  const callAccount: ActiveCallAccount = {
+    accountId: meta.accountId,
+    isEvent: Boolean(meta.isEvent),
+  };
   try {
-    await runCall(callId, async () => {
-      if (!loadedWorker || !envProxy) throw new Error("Worker not loaded");
-      await fn(loadedWorker, envProxy, ctx);
-    });
+    await executionAccountContext.run(callAccount, () =>
+      runCall(callId, async () => {
+        if (!loadedWorker || !envProxy) throw new Error("Worker not loaded");
+        await fn(loadedWorker, envProxy, ctx);
+      }),
+    );
   } finally {
     done();
   }
@@ -873,14 +927,18 @@ self.onmessage = async (ev: { data: HostToWorkerMessage }) => {
 
     case "cancel": {
       const controller = activeAborts.get(msg.callId);
+      const release = activeCallReleaseOnCancel.get(msg.callId);
       if (controller) {
-        callContext.run(msg.callId, () => controller.abort(msg.reason ?? "timeout"));
+        runWithCallContext(msg.callId, () => controller.abort(msg.reason ?? "timeout"));
       }
+      release?.();
       return;
     }
     case "abort_active":
-      for (const [id, controller] of activeAborts.entries()) {
-        callContext.run(id, () => controller.abort("shutdown"));
+      for (const [id, controller] of [...activeAborts.entries()]) {
+        const release = activeCallReleaseOnCancel.get(id);
+        runWithCallContext(id, () => controller.abort("shutdown"));
+        release?.();
       }
       return;
     case "set_vars": {
@@ -966,10 +1024,8 @@ self.onmessage = async (ev: { data: HostToWorkerMessage }) => {
 
     case "dispatch_event": {
       const { event, accountId, selfUserId } = msg;
-      await accountContext.run(accountId, () =>
-        runHandlerCall(msg.callId, { accountId, selfUserId }, (worker, env, ctx) =>
-          worker.slack?.(event, env, Object.freeze({ ...ctx, accountId, selfUserId })),
-        ),
+      await runHandlerCall(msg.callId, { accountId, selfUserId, isEvent: true }, (worker, env, ctx) =>
+        worker.slack?.(event, env, Object.freeze({ ...ctx, accountId, selfUserId })),
       );
       return;
     }
@@ -1133,7 +1189,8 @@ self.onmessage = async (ev: { data: HostToWorkerMessage }) => {
       };
 
       try {
-        await runCall(callId, async () => {
+        await executionAccountContext.run({ accountId, isEvent: false }, () =>
+          runCall(callId, async () => {
           if (!loadedWorker || !envProxy) throw new Error("Worker not loaded");
           if (typeof loadedWorker.fetch !== "function") {
             const err = new Error("Worker has no fetch() handler") as Error & { code?: string };
@@ -1395,7 +1452,8 @@ self.onmessage = async (ev: { data: HostToWorkerMessage }) => {
             ctx.signal.removeEventListener("abort", onShutdownAbort);
             activeReader = null;
           }
-        });
+        }),
+        );
       } finally {
         activeFetchResPulls.delete(callId);
         activeFetchResCancels.delete(callId);
@@ -1409,7 +1467,9 @@ self.onmessage = async (ev: { data: HostToWorkerMessage }) => {
       workerShuttingDown = true;
       await runCall(msg.callId, async () => {
         for (const [id, controller] of activeAborts.entries()) {
-          if (id !== msg.callId) controller.abort("shutdown");
+          if (id !== msg.callId) {
+            runWithCallContext(id, () => controller.abort("shutdown"));
+          }
         }
         const hasAiWork = aiRuntimeInstance !== null || aiRuntimePromise !== null;
         const totalBudget = msg.timeoutMs ?? 5_000;

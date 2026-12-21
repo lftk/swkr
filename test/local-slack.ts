@@ -52,6 +52,8 @@ export function localSlack(
   });
   const credentials = {
     accountId: "work",
+    teamId: "T",
+    userId: "U",
     token: "mock",
     cookieD: "mock",
     apiBaseUrl: "http://127.0.0.1:" + server.port,

@@ -1,7 +1,7 @@
 {
   "name": "lyrics-status",
   "main": "main.ts",
-  // Set `defaultAccount` if you have more than one Slack account configured.
+  // Optional: pin a specific account outside Slack events (defaults to the first valid registered account).
   // "defaultAccount": "work",
   // Run `scheduled()` every minute (cron uses the daemon's local time).
   "triggers": {

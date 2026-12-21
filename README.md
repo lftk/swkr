@@ -35,7 +35,7 @@ Replace `main.ts` with this example to reply to plain messages in one channel an
 export default {
   async slack(ev, env, ctx) {
     if (ev.type !== "message" || ev.subtype || ev.bot_id) return;
-    if (!ctx.selfUserId || !ev.user || ev.user === ctx.selfUserId) return;
+    if (!ev.user || ev.user === ctx.selfUserId) return;
     if (!env.vars.ACCOUNT || ctx.accountId !== env.vars.ACCOUNT) return;
     if (!env.vars.CHANNEL || ev.channel !== env.vars.CHANNEL) return;
 
@@ -83,12 +83,12 @@ For scheduled work, add `"triggers": { "crons": ["0 8 * * 1-5", "@daily"] }` and
 
 `ev` retains the native Slack payload. Check `ev.message` and `ev.previous_message` for edits, and `ev.user` or `ev.users` for presence changes. The SDK includes `@slack/types` events and RTM `presence_change`. To type an additional event, use `SlackWorker<{ type: "user_typing"; channel: string; user: string }>`.
 
-`ctx.accountId` and `ctx.selfUserId` identify the resolved account and user (always set for Slack events; resolved from `defaultAccount` or the sole account for init, timer and cron handlers, or `null` when ambiguous). Slack, init, timer and cron handlers receive an abort `signal` and `waitUntil(promise)` for background work. Use a timer for work that must survive restarts.
+`ctx.accountId` and `ctx.selfUserId` identify the resolved account and user (the event account for Slack events, or `defaultAccount` / the first valid registered account with a verified `selfUserId` for `init`, `timer`, `scheduled`, and `fetch`). Worker activation fails before `init` if `defaultAccount` is unregistered/invalid or if no valid account is available. Each handler call pins its resolved account across `env.slack`, presence writes, and `env.ai` `slackTools`. Slack, init, timer, scheduled and fetch handlers receive an abort `signal` and `waitUntil(promise)` for background work. Use a timer for work that must survive restarts.
 
 ### Bindings
 
-- **Slack** — Call typed methods on `env.slack` (including `env.slack.client.counts()` for unread counts) or use `apiCall(method, params)`. Calls default to the event account. For multi-account writes outside events, set `defaultAccount` or select `env.slack.account("work")`. Use `listAccounts()` to inspect connections.
-- **Presence** — Call `env.slack.watchPresence("U123")` in `init` to subscribe on each activation. Use `unwatchPresence` and `listWatchedPresence` to manage this instance’s watches. All active Slack handlers receive presence events.
+- **Slack** — Call typed methods on `env.slack` (including `env.slack.client.counts()` for unread counts) or use `apiCall(method, params)`. Calls default to the current call's resolved account (`ctx.accountId`: the event account in `slack()`, or `defaultAccount` / the first valid registered account otherwise). Use `env.slack.account("work")` to target another account explicitly, and `listAccounts()` to inspect connections.
+- **Presence** — Call `env.slack.watchPresence("U123")` in `init` to subscribe on each activation. Use `unwatchPresence` and `listWatchedPresence` to manage this instance’s watches (`listWatchedPresence()` scopes to the event account inside `slack()` and lists all watched accounts when called unscoped outside `slack()`). All active Slack handlers receive presence events.
 - **KV** — Store JSON with `env.kv.set(key, value, { ttlMs: 60000 })`. Omit `ttlMs` for no expiry. Use `get<T>(key)`, `delete(key)` and `list(prefix)` within the Worker’s namespace. Include `ctx.accountId` in keys to separate accounts.
 - **Database** — Each Worker gets an isolated SQLite database at `env.db` (stored lazily at `$SWKR_HOME/data/worker-dbs/<name>/db.sqlite` with WAL, `busy_timeout = 5000`, `foreign_keys = ON`, and `ATTACH DATABASE` disabled). Use `exec(sql)` for schema DDL, `prepare(sql).bind(...).all<T>() / first<T>() / run()` for parameterized queries, and `batch(statements)` for atomic transactions. `swkr uninstall --purge` removes the database files (`-wal` and `-shm` included).
 - **Timers** — `env.timers.set("remind", { delayMs: 60000, payload: { channel } })` creates or replaces a timer. Use `fireAt` for an absolute Unix millisecond deadline. Manage pending timers with `cancel(key)` and `list(prefix)`.

@@ -43,12 +43,12 @@ export interface SlackExecutionContext {
   /** Aborted when the handler times out or the Worker is shutting down. */
   readonly signal: AbortSignal;
   /**
-   * Resolved Slack account ID (`defaultAccount` or sole connected account for `init`/`timer`/`scheduled`,
-   * always present for `slack` events). `null` when multiple accounts exist with no `defaultAccount`.
+   * Resolved Slack account ID (`defaultAccount` or the first valid registered account for
+   * `init`/`timer`/`scheduled`/`fetch`, or the originating account for `slack` events).
    */
-  readonly accountId: string | null;
-  /** Self user ID for the resolved account, or `null` when unavailable or ambiguous. */
-  readonly selfUserId: string | null;
+  readonly accountId: string;
+  /** Self user ID for the resolved account. */
+  readonly selfUserId: string;
 }
 
 export interface RetryPolicy {
@@ -60,7 +60,7 @@ export interface RetryPolicy {
 
 export interface SlackEventContext extends SlackExecutionContext {
   readonly accountId: string;
-  readonly selfUserId: string | null;
+  readonly selfUserId: string;
 }
 
 export interface PresenceWatch {

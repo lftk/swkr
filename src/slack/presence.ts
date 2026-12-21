@@ -30,20 +30,62 @@ export class PresenceSubscriptions {
     );
   }
 
+  private enqueue(accountId: string, fn: () => Promise<void> | void): Promise<void> {
+    const last = this.pending.get(accountId) ?? Promise.resolve();
+    const next = last.then(fn, fn);
+    this.pending.set(accountId, next);
+    return next.finally(() => {
+      if (this.pending.get(accountId) === next) this.pending.delete(accountId);
+    });
+  }
+
+  private sendCurrent(accountId: string): Promise<void> | void {
+    if (!this.send) return;
+    const users = new Set<string>();
+    for (const watches of this.active) {
+      for (const user of watches.get(accountId) ?? []) users.add(user);
+    }
+    return this.send(accountId, [...users].sort());
+  }
+
   async update(
     watches: PresenceWatches,
     accountId: string,
     user: string,
     watch: boolean,
   ): Promise<void> {
-    const users = watches.get(accountId) ?? new Set<string>();
-    if (users.has(user) === watch) return;
-    if (watch) users.add(user);
-    else users.delete(user);
-    if (users.size) watches.set(accountId, users);
-    else watches.delete(accountId);
     // During init changes are visible to this instance only. Retired instances stay detached.
-    if (this.active.has(watches)) await this.sync(accountId);
+    if (!this.active.has(watches)) {
+      const users = watches.get(accountId) ?? new Set<string>();
+      if (users.has(user) === watch) return;
+      if (watch) users.add(user);
+      else users.delete(user);
+      if (users.size) watches.set(accountId, users);
+      else watches.delete(accountId);
+      return;
+    }
+
+    await this.enqueue(accountId, async () => {
+      if (!this.active.has(watches)) return;
+      const users = watches.get(accountId) ?? new Set<string>();
+      if (users.has(user) === watch) return;
+
+      if (watch) users.add(user);
+      else users.delete(user);
+      if (users.size) watches.set(accountId, users);
+      else watches.delete(accountId);
+
+      try {
+        await this.sendCurrent(accountId);
+      } catch (err) {
+        const current = watches.get(accountId) ?? new Set<string>();
+        if (watch) current.delete(user);
+        else current.add(user);
+        if (current.size) watches.set(accountId, current);
+        else watches.delete(accountId);
+        throw err;
+      }
+    });
   }
 
   async replace(previous?: PresenceWatches, next?: PresenceWatches): Promise<void> {
@@ -64,20 +106,6 @@ export class PresenceSubscriptions {
   // Serialize IPC sends per account so a delayed update cannot overwrite a newer snapshot.
   async sync(accountId: string): Promise<void> {
     if (!this.send) return;
-    const sendCurrent = () => {
-      const users = new Set<string>();
-      for (const watches of this.active) {
-        for (const user of watches.get(accountId) ?? []) users.add(user);
-      }
-      return this.send?.(accountId, [...users].sort());
-    };
-    const last = this.pending.get(accountId) ?? Promise.resolve();
-    const next = last.then(sendCurrent, sendCurrent);
-    this.pending.set(accountId, next);
-    try {
-      await next;
-    } finally {
-      if (this.pending.get(accountId) === next) this.pending.delete(accountId);
-    }
+    await this.enqueue(accountId, () => this.sendCurrent(accountId));
   }
 }

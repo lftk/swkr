@@ -1,4 +1,9 @@
 import type { SlackAccountInfo } from "../sdk/index.ts";
+import {
+  isNonEmptyString,
+  selectExecutionAccount,
+  type ResolvedAccountContext,
+} from "./account-selection.ts";
 import type { SlackAccountTransport } from "./client.ts";
 import type { LiveEvent } from "./event.ts";
 import type { SlackWorkersRepository } from "../storage/repository.ts";
@@ -30,7 +35,12 @@ const DEFAULT_SIGNAL_RATE_LIMIT_WAIT_MS = 45_000;
 
 export interface SlackHubSurface {
   listAccounts(): SlackAccountInfo[] | Promise<SlackAccountInfo[]>;
-  resolveAccountId(requested?: string, fallback?: string, writing?: boolean): string;
+  resolveExecutionAccount(
+    requested?: string,
+    fallback?: string,
+  ): ResolvedAccountContext | Promise<ResolvedAccountContext>;
+  resolveAccountId(requested?: string, fallback?: string): string;
+  assertEventIdentity(accountId: string, selfUserId: string): void;
   callApi(
     accountId: string,
     method: string,
@@ -44,10 +54,13 @@ export class SlackHub implements SlackHubSurface {
   private readonly clients = new Map<string, SlackAccountTransport>();
   private readonly writeQueues = new Map<string, RateLimitQueue>();
   private readonly statusByAccount = new Map<string, AccountRuntimeStatus>();
+  private readonly authVersion = new Map<string, number>();
   private readonly singleflight = new Singleflight();
   private readonly devPresenceBySession = new Map<string, PresenceWatches>();
   readonly presence = new PresenceSubscriptions(async (accountId, users) => {
     const client = this.clients.get(accountId);
+    const status = this.statusByAccount.get(accountId);
+    if (status?.auth === "invalid") return;
     if (client?.isConnected()) await client.subscribePresence(users);
   });
   private readonly readRateLimitUntil = new Map<string, number>();
@@ -60,9 +73,24 @@ export class SlackHub implements SlackHubSurface {
 
   registerAccount(client: SlackAccountTransport): void {
     const id = client.accountId;
+    if (!isNonEmptyString(id)) {
+      throw new Error("Invalid Slack account: accountId must be a non-empty string.");
+    }
+    let verifiedSelfUserId: string | null = null;
     if (client.identity) {
+      if (!isNonEmptyString(client.identity.teamId) || !isNonEmptyString(client.identity.userId)) {
+        this.statusByAccount.set(id, {
+          accountId: id,
+          connected: false,
+          auth: "invalid",
+          lastError: "Invalid account identity: teamId and userId must be non-empty strings",
+          selfUserId: null,
+        });
+        return;
+      }
       try {
         this.repo.bindIdentity(id, client.identity.teamId, client.identity.userId);
+        verifiedSelfUserId = client.identity.userId;
       } catch (err) {
         this.statusByAccount.set(id, {
           accountId: id,
@@ -80,37 +108,33 @@ export class SlackHub implements SlackHubSurface {
       accountId: id,
       connected: false,
       auth: "unknown",
-      selfUserId: null,
+      selfUserId: verifiedSelfUserId,
     });
   }
 
-  resolveAccountId(requested?: string, fallback?: string, writing = false): string {
-    const candidate = requested ?? fallback;
-    if (candidate) {
-      if (!this.clients.has(candidate)) {
-        throw new Error(`Slack account "${candidate}" is not registered`);
-      }
-      return candidate;
-    }
-    if (writing && this.statusByAccount.size > 1) {
-      throw new BlockedExecutionError(
-        "Select env.slack.account(id) or defaultAccount for writes outside events",
+  resolveExecutionAccount(requested?: string, fallback?: string): ResolvedAccountContext {
+    return selectExecutionAccount(this.listAccounts(), { requested, fallback });
+  }
+
+  resolveAccountId(requested?: string, fallback?: string): string {
+    return this.resolveExecutionAccount(requested, fallback).accountId;
+  }
+
+  assertEventIdentity(accountId: string, selfUserId: string): void {
+    const resolved = this.resolveExecutionAccount(accountId);
+    if (resolved.selfUserId !== selfUserId) {
+      throw new Error(
+        `Slack event selfUserId "${selfUserId}" does not match account "${accountId}" (${resolved.selfUserId}).`,
       );
     }
-    const first = this.clients.keys().next().value;
-    if (!first) {
-      throw new Error("No Slack accounts are registered");
-    }
-    return first;
   }
 
   private getClient(accountId: string): SlackAccountTransport {
+    this.resolveExecutionAccount(accountId);
     const client = this.clients.get(accountId);
     if (!client) {
       throw new Error(`Slack account "${accountId}" is not registered`);
     }
-    if (this.statusByAccount.get(accountId)?.auth === "invalid")
-      throw new SlackAuthError("invalid_auth");
     return client;
   }
 
@@ -125,11 +149,15 @@ export class SlackHub implements SlackHubSurface {
   listAccounts(): AccountRuntimeStatus[] {
     return [...this.statusByAccount.values()].map((status) => {
       const client = this.clients.get(status.accountId);
+      const rawSelf =
+        status.auth === "invalid"
+          ? null
+          : (client?.getSelfUserId() ?? client?.identity?.userId ?? status.selfUserId);
       return {
         ...status,
         connected: client?.isConnected() ?? false,
         // Before the first connection, fall back to the identity verified at import.
-        selfUserId: client?.getSelfUserId() ?? client?.identity?.userId ?? status.selfUserId,
+        selfUserId: isNonEmptyString(rawSelf) ? rawSelf : null,
       };
     });
   }
@@ -137,14 +165,49 @@ export class SlackHub implements SlackHubSurface {
   private readonly retries = new Map<string, ReturnType<typeof setTimeout>>();
   private stopping = false;
 
+  private markAuthInvalid(accountId: string, reason: string): void {
+    const status = this.statusByAccount.get(accountId);
+    const prevVersion = this.authVersion.get(accountId) ?? 0;
+    this.authVersion.set(accountId, prevVersion + 1);
+    const alreadyInvalid = status?.auth === "invalid";
+    if (status) {
+      status.auth = "invalid";
+      status.selfUserId = null;
+      if (!alreadyInvalid) {
+        status.lastError = reason;
+      }
+    }
+    const timer = this.retries.get(accountId);
+    if (timer) {
+      clearTimeout(timer);
+      this.retries.delete(accountId);
+    }
+    const client = this.clients.get(accountId);
+    if (client) {
+      void client.stop().catch(() => {});
+    }
+    if (!alreadyInvalid) {
+      this.opts.onAuthInvalid?.(accountId, reason);
+    }
+  }
+
   async startAll(): Promise<void> {
     this.stopping = false;
-    await Promise.all([...this.clients.values()].map((client) => this.connect(client)));
+    await Promise.all(
+      [...this.clients.values()]
+        .filter((client) => this.statusByAccount.get(client.accountId)?.auth !== "invalid")
+        .map((client) => this.connect(client)),
+    );
   }
 
   private scheduleRetry(client: SlackAccountTransport, err: unknown): void {
     const id = client.accountId;
-    if (this.stopping || err instanceof SlackAuthError) return;
+    if (
+      this.stopping ||
+      err instanceof SlackAuthError ||
+      this.statusByAccount.get(id)?.auth === "invalid"
+    )
+      return;
     clearTimeout(this.retries.get(id));
     let delay: number;
     if (err instanceof SlackRateLimitError) {
@@ -167,9 +230,14 @@ export class SlackHub implements SlackHubSurface {
     try {
       await this.startAccount(client);
     } catch (err) {
-      const status = this.statusByAccount.get(client.accountId)!;
-      status.lastError = String(err);
-      if (err instanceof SlackAuthError) status.auth = "invalid";
+      if (err instanceof SlackAuthError) {
+        this.markAuthInvalid(client.accountId, err.message);
+      } else {
+        const status = this.statusByAccount.get(client.accountId);
+        if (status && status.auth !== "invalid") {
+          status.lastError = String(err);
+        }
+      }
       this.scheduleRetry(client, err);
     }
   }
@@ -183,13 +251,46 @@ export class SlackHub implements SlackHubSurface {
 
   private async startAccount(client: SlackAccountTransport): Promise<void> {
     const accountId = client.accountId;
+    if (this.statusByAccount.get(accountId)?.auth === "invalid") {
+      throw new SlackAuthError("invalid_auth");
+    }
+    const connectAuthVersion = this.authVersion.get(accountId) ?? 0;
 
     await client.start({
+      onIdentityVerified: ({ teamId, userId }) => {
+        if ((this.authVersion.get(accountId) ?? 0) !== connectAuthVersion) {
+          throw new SlackAuthError("invalid_auth");
+        }
+        const status = this.statusByAccount.get(accountId);
+        if (!client.identity && !teamId) {
+          this.markAuthInvalid(accountId, "identity_unverified");
+          throw new SlackAuthError("identity_unverified");
+        }
+        if (teamId) {
+          try {
+            this.repo.bindIdentity(accountId, teamId, userId);
+          } catch (err) {
+            this.markAuthInvalid(accountId, "identity_changed");
+            throw new SlackAuthError("identity_changed");
+          }
+        }
+        if (status && status.auth !== "invalid") {
+          status.selfUserId = userId;
+        }
+      },
       onConnected: async () => {
         const status = this.statusByAccount.get(accountId);
+        if (
+          (this.authVersion.get(accountId) ?? 0) !== connectAuthVersion ||
+          status?.auth === "invalid"
+        ) {
+          void client.stop().catch(() => {});
+          return;
+        }
         if (status) {
           status.connected = true;
-          status.selfUserId = client.getSelfUserId();
+          const selfUserId = client.getSelfUserId() ?? client.identity?.userId ?? status.selfUserId;
+          status.selfUserId = isNonEmptyString(selfUserId) ? selfUserId : null;
           status.lastError = undefined;
           status.auth = "valid";
         }
@@ -197,18 +298,30 @@ export class SlackHub implements SlackHubSurface {
         await this.presence.sync(accountId);
       },
       onDisconnected: (reason) => {
-        this.statusByAccount.get(accountId)!.lastError = reason;
+        const status = this.statusByAccount.get(accountId);
+        if (status && status.auth !== "invalid") {
+          status.lastError = reason;
+        }
       },
       onAuthInvalid: (reason) => {
-        const status = this.statusByAccount.get(accountId)!;
-        status.auth = "invalid";
-        status.lastError = reason;
-        this.opts.onAuthInvalid?.(accountId, reason);
+        this.markAuthInvalid(accountId, reason);
       },
       onEvent: (event) => {
         if (this.stopping) return;
+        const status = this.statusByAccount.get(accountId);
+        if (
+          (this.authVersion.get(accountId) ?? 0) !== connectAuthVersion ||
+          status?.auth === "invalid"
+        ) {
+          return;
+        }
+        const selfUserId = client.getSelfUserId() ?? client.identity?.userId;
+        if (!isNonEmptyString(accountId) || !isNonEmptyString(selfUserId)) {
+          console.error(`[hub:${accountId}] dropping event: account selfUserId is unavailable`);
+          return;
+        }
         try {
-          this.opts.onEvent?.({ accountId, selfUserId: client.getSelfUserId(), event });
+          this.opts.onEvent?.({ accountId, selfUserId, event });
         } catch (err) {
           console.error(`[hub:${accountId}] event dispatch failed:`, err);
         }
@@ -224,6 +337,10 @@ export class SlackHub implements SlackHubSurface {
   async setDevPresenceUsers(sessionId: string, accountId: string, users: string[]): Promise<void> {
     const previous = this.devPresenceBySession.get(sessionId);
     if (!previous) return; // Ignore requests that outlive the event stream.
+    if (users.length > 0) {
+      // Allow clearing watches on an invalidated account, but reject adding/keeping active watches.
+      this.getClient(accountId);
+    }
     const next = new Map(previous);
     if (users.length) next.set(accountId, new Set(users));
     else next.delete(accountId);
@@ -247,6 +364,9 @@ export class SlackHub implements SlackHubSurface {
     if (blockedReason) {
       throw new BlockedExecutionError(blockedReason);
     }
+    if (Object.prototype.hasOwnProperty.call(params, "token") && params.token !== undefined) {
+      throw new BlockedExecutionError('Slack API parameter "token" cannot be overridden');
+    }
 
     const client = this.getClient(accountId);
     const kind = classifySlackMethod(method);
@@ -260,7 +380,16 @@ export class SlackHub implements SlackHubSurface {
           .map((name) => [name, params[name]]),
       ]);
       return this.singleflight.run(key, () =>
-        this.runWithReadRateTracking(accountId, method, () => client.apiCall(method, params)),
+        this.runWithReadRateTracking(accountId, method, async () => {
+          try {
+            return await client.apiCall(method, params);
+          } catch (err) {
+            if (err instanceof SlackAuthError) {
+              this.markAuthInvalid(accountId, err.message);
+            }
+            throw err;
+          }
+        }),
       );
     }
 
@@ -268,17 +397,25 @@ export class SlackHub implements SlackHubSurface {
       opts.maxRateLimitWaitMs ?? (opts.signal ? DEFAULT_SIGNAL_RATE_LIMIT_WAIT_MS : undefined);
     return this.getWriteQueue(accountId).schedule(
       async () => {
-        // Check after every queue wait, including Retry-After.
+        // Re-check abort and account auth validity before every send attempt (including 429 retries).
         opts.signal?.throwIfAborted();
+        const current = this.getClient(accountId);
+        if (current !== client) {
+          throw new SlackAuthError("identity_changed");
+        }
         const finish = opts.onSend?.();
         try {
-          const result = await client.apiCall(method, params);
+          const result = await current.apiCall(method, params);
           finish?.("confirmed");
           return result;
         } catch (err) {
+          if (err instanceof SlackAuthError) {
+            this.markAuthInvalid(accountId, err.message);
+          }
           if (
             err instanceof SlackRateLimitError ||
             err instanceof SlackAuthError ||
+            err instanceof BlockedExecutionError ||
             (err instanceof Error && err.message.startsWith("Slack API "))
           )
             finish?.("rejected");

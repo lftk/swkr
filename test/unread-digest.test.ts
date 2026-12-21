@@ -395,7 +395,7 @@ describe("examples/unread-digest agentic Worker", () => {
     }
   });
 
-  test("scheduled and timer ctx resolve accountId and selfUserId for defaultAccount and null when ambiguous", async () => {
+  test("scheduled and timer ctx resolve defaultAccount and fall back to the first account when unset", async () => {
     let slackAPort = 0;
     const slackA = localSlack((req) =>
       req.method === "rtm.connect"
@@ -430,6 +430,7 @@ describe("examples/unread-digest agentic Worker", () => {
       export default {
         async scheduled(_ctrl, env, ctx) {
           await env.kv.set("cron_ctx", { accountId: ctx.accountId, selfUserId: ctx.selfUserId });
+          await env.slack.chat.postMessage({ channel: "C_CRON", text: ctx.accountId });
         },
         async timer(_ev, env, ctx) {
           await env.kv.set("timer_ctx", { accountId: ctx.accountId, selfUserId: ctx.selfUserId });
@@ -460,8 +461,22 @@ describe("examples/unread-digest agentic Worker", () => {
     const db = openDatabase(":memory:");
     const repo = new SlackWorkersRepository(db);
     const hub = new SlackHub(repo);
-    hub.registerAccount(new SlackPersonalClient({ ...slackA.credentials, accountId: "alpha" }));
-    hub.registerAccount(new SlackPersonalClient({ ...slackB.credentials, accountId: "beta" }));
+    hub.registerAccount(
+      new SlackPersonalClient({
+        ...slackA.credentials,
+        accountId: "alpha",
+        teamId: "T_A",
+        userId: "U_ALPHA",
+      }),
+    );
+    hub.registerAccount(
+      new SlackPersonalClient({
+        ...slackB.credentials,
+        accountId: "beta",
+        teamId: "T_B",
+        userId: "U_BETA",
+      }),
+    );
     await hub.startAll();
     const timers = new TimerScheduler(repo);
 
@@ -503,13 +518,23 @@ describe("examples/unread-digest agentic Worker", () => {
         payload: null,
       });
       expect(repo.kv.get("ctx-ambiguous", "cron_ctx")).toEqual({
-        accountId: null,
-        selfUserId: null,
+        accountId: "alpha",
+        selfUserId: "U_ALPHA",
       });
       expect(repo.kv.get("ctx-ambiguous", "timer_ctx")).toEqual({
-        accountId: null,
-        selfUserId: null,
+        accountId: "alpha",
+        selfUserId: "U_ALPHA",
       });
+      expect(
+        slackB.requests
+          .filter((r) => r.method === "chat.postMessage")
+          .map((r) => r.params.get("text")),
+      ).toEqual(["beta"]);
+      expect(
+        slackA.requests
+          .filter((r) => r.method === "chat.postMessage")
+          .map((r) => r.params.get("text")),
+      ).toEqual(["alpha"]);
     } finally {
       await hostDefault.shutdown();
       await hostAmbiguous.shutdown();

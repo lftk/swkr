@@ -4,6 +4,7 @@ import { basename, join, resolve } from "node:path";
 import { extractInheritedModelOrigin, mergeAiConfigs } from "../ai/config-merge.ts";
 import { HostStdioMcpManager } from "../ai/mcp-stdio-host.ts";
 import type { PresenceWatches } from "../slack/presence.ts";
+import { isValidLiveEvent } from "../slack/account-selection.ts";
 import type { LiveEvent } from "../slack/event.ts";
 import type {
   AiWorkerConfig,
@@ -22,7 +23,6 @@ import {
   isSlackRateLimitError,
   SlackRateLimitError,
 } from "../slack/errors.ts";
-import { classifySlackMethod } from "../slack/method-policy.ts";
 import type { SlackHubSurface } from "../slack/hub.ts";
 import type { SlackWorkersRepository, WorkerLogLevel } from "../storage/repository.ts";
 import { isDbMutatedError, WorkerDbManager } from "../storage/worker-db.ts";
@@ -95,6 +95,7 @@ interface PendingFetch {
 }
 
 interface PendingCall {
+  accountId?: string;
   controller: AbortController;
   dbController: AbortController;
   background: number;
@@ -256,11 +257,12 @@ export class BunWorkerHost implements WorkerInstance {
         } finally {
           cleanupVerifiedTemp();
         }
-        beforeInit?.(host.manifest, host.activationId);
-
         const extraSecrets = deps.getExtraSecrets
           ? await deps.getExtraSecrets(host.manifest.name)
           : {};
+        const accountCtx = await host.resolveExecutionAccountContext();
+        beforeInit?.(host.manifest, host.activationId);
+
         const mergedVars: Record<string, string> = {
           ...(config?.vars ?? {}),
           ...extraSecrets,
@@ -273,7 +275,7 @@ export class BunWorkerHost implements WorkerInstance {
         const inheritedModelOrigin = extractInheritedModelOrigin(globalAi.ai, config?.ai);
         host.postToThread({
           type: "set_ai_config",
-          defaultAccount: host.manifest.defaultAccount,
+          defaultAccount: accountCtx.accountId,
           config: {
             config: mergedAi,
             ...(inheritedModelOrigin ? { inheritedModelOrigin } : {}),
@@ -292,7 +294,6 @@ export class BunWorkerHost implements WorkerInstance {
         });
 
         if (host.manifest.hasInit && !deps.repo.isPaused(host.manifest.name)) {
-          const accountCtx = await host.resolveExecutionAccountContext();
           await host.invokeCall({ type: "init", ...accountCtx }, loadTimeoutMs);
         }
         return host;
@@ -742,17 +743,18 @@ export class BunWorkerHost implements WorkerInstance {
           selfUserId,
         }));
 
+      case "slack.resolveAccount": {
+        const [requestedAccountId] = args as [string | undefined];
+        return this.resolveCallAccountId(requestedAccountId, call.accountId);
+      }
+
       case "slack.apiCall": {
         const [requestedAccountId, apiMethod, params] = args as [
           string | undefined,
           string,
           Record<string, unknown> | undefined,
         ];
-        const accountId = hub.resolveAccountId(
-          requestedAccountId,
-          this.manifest.defaultAccount,
-          classifySlackMethod(apiMethod) === "write",
-        );
+        const accountId = this.resolveCallAccountId(requestedAccountId, call.accountId);
         const signal = AbortSignal.any([call.controller.signal, rpcSignal]);
         const maxRateLimitWaitMs = Math.max(
           0,
@@ -773,7 +775,7 @@ export class BunWorkerHost implements WorkerInstance {
       case "slack.watchPresence":
       case "slack.unwatchPresence": {
         const [requested, userId] = args as [string | undefined, string];
-        const accountId = hub.resolveAccountId(requested, this.manifest.defaultAccount, true);
+        const accountId = this.resolveCallAccountId(requested, call.accountId);
         return hub.presence.update(
           this.watches,
           accountId,
@@ -991,28 +993,50 @@ export class BunWorkerHost implements WorkerInstance {
     }
   }
 
-  private async resolveExecutionAccountContext(): Promise<{
-    accountId: string | null;
-    selfUserId: string | null;
-  }> {
-    try {
-      const accounts = await this.deps.hub.listAccounts();
-      const preferred = this.manifest.defaultAccount;
-      const selected = preferred
-        ? accounts.find((a) => a.accountId === preferred)
-        : accounts.length === 1
-          ? accounts[0]
-          : undefined;
-      return selected
-        ? { accountId: selected.accountId, selfUserId: selected.selfUserId }
-        : { accountId: null, selfUserId: null };
-    } catch {
-      return { accountId: null, selfUserId: null };
+  private resolveCallAccountId(
+    requestedAccountId: string | undefined,
+    callAccountId: string | undefined,
+  ): string {
+    if (requestedAccountId !== undefined) {
+      return this.deps.hub.resolveAccountId(requestedAccountId);
     }
+    if (callAccountId !== undefined) {
+      return this.deps.hub.resolveAccountId(callAccountId);
+    }
+    return this.deps.hub.resolveAccountId(undefined, this.manifest.defaultAccount);
+  }
+
+  private async resolveExecutionAccountContext(): Promise<{
+    accountId: string;
+    selfUserId: string;
+  }> {
+    return await this.deps.hub.resolveExecutionAccount(undefined, this.manifest.defaultAccount);
   }
 
   dispatchEvent(input: LiveEvent, timeoutMs = this.manifest.timeoutMs): Promise<void> {
-    return this.invokeCall({ type: "dispatch_event", ...input }, timeoutMs);
+    const normalized =
+      input && typeof input === "object"
+        ? { accountId: input.accountId, selfUserId: input.selfUserId, event: input.event }
+        : input;
+    if (!isValidLiveEvent(normalized)) {
+      return Promise.reject(
+        new Error("Invalid Slack event: accountId, selfUserId, and event.type must be non-empty strings."),
+      );
+    }
+    try {
+      this.deps.hub.assertEventIdentity(normalized.accountId, normalized.selfUserId);
+    } catch (err) {
+      return Promise.reject(err instanceof Error ? err : new Error(String(err)));
+    }
+    return this.invokeCall(
+      {
+        type: "dispatch_event",
+        accountId: normalized.accountId,
+        selfUserId: normalized.selfUserId,
+        event: normalized.event,
+      },
+      timeoutMs,
+    );
   }
 
   async dispatchTimer(timer: SlackTimerEvent, timeoutMs = this.manifest.timeoutMs): Promise<void> {
@@ -1394,6 +1418,7 @@ export class BunWorkerHost implements WorkerInstance {
         };
 
         this.pendingCalls.set(callId, {
+          accountId: accountCtx.accountId,
           resolve: () => {},
           reject: rejectResponse,
           timer,
@@ -1633,7 +1658,9 @@ export class BunWorkerHost implements WorkerInstance {
           this.callError(call, `Worker "${this.manifest.name}" timed out after ${timeoutMs}ms`),
         );
       }, timeoutMs);
+      const callAccountId = "accountId" in payload ? payload.accountId : undefined;
       this.pendingCalls.set(callId, {
+        accountId: callAccountId,
         resolve: resolveCall,
         reject: rejectCall,
         timer,

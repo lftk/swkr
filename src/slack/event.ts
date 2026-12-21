@@ -6,7 +6,7 @@ export interface SlackFrame {
 
 export interface LiveEvent {
   accountId: string;
-  selfUserId: string | null;
+  selfUserId: string;
   event: SlackFrame;
 }
 

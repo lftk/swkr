@@ -34,6 +34,22 @@ function makeTempDir(prefix = "swkr-ai-test-"): string {
   return dir;
 }
 
+function createDummyClient(accountId = "work"): SlackPersonalClient {
+  return new SlackPersonalClient({
+    accountId,
+    token: "mock",
+    cookieD: "mock",
+    teamId: "T",
+    userId: "U",
+  });
+}
+
+function createTestHub(repo: SlackWorkersRepository): SlackHub {
+  const hub = new SlackHub(repo);
+  hub.registerAccount(createDummyClient());
+  return hub;
+}
+
 afterEach(() => {
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop()!;
@@ -1289,7 +1305,7 @@ describe("MCP servers (stdio Host lifecycle + HTTP), write-tool protection, and 
 
     const db = openDatabase(":memory:");
     const repo = new SlackWorkersRepository(db);
-    const hub = new SlackHub(repo);
+    const hub = createTestHub(repo);
     const timers = new TimerScheduler(repo);
 
     let host: BunWorkerHost | undefined;
@@ -1350,7 +1366,7 @@ describe("MCP servers (stdio Host lifecycle + HTTP), write-tool protection, and 
 
     const db = openDatabase(":memory:");
     const repo = new SlackWorkersRepository(db);
-    const hub = new SlackHub(repo);
+    const hub = createTestHub(repo);
     const timers = new TimerScheduler(repo);
 
     let host: BunWorkerHost | undefined;
@@ -1400,7 +1416,7 @@ describe("MCP servers (stdio Host lifecycle + HTTP), write-tool protection, and 
 
     const db = openDatabase(":memory:");
     const repo = new SlackWorkersRepository(db);
-    const hub = new SlackHub(repo);
+    const hub = createTestHub(repo);
     const timers = new TimerScheduler(repo);
 
     try {
@@ -1537,7 +1553,7 @@ describe("MCP servers (stdio Host lifecycle + HTTP), write-tool protection, and 
 
     const container = new SlackWorkersContainer({
       config: loadConfig({ homeDir: home, dbPath: ":memory:", workersDir }),
-      clients: [],
+      clients: [createDummyClient()],
     });
     try {
       const entry = join(workerDir, "main.ts");
@@ -1632,7 +1648,7 @@ setInterval(() => {}, 60_000);
 
     const db = openDatabase(":memory:");
     const repo = new SlackWorkersRepository(db);
-    const hub = new SlackHub(repo);
+    const hub = createTestHub(repo);
     const timers = new TimerScheduler(repo);
 
     let host: BunWorkerHost | undefined;
@@ -1747,7 +1763,7 @@ while (true) {
 
     const db = openDatabase(":memory:");
     const repo = new SlackWorkersRepository(db);
-    const hub = new SlackHub(repo);
+    const hub = createTestHub(repo);
     const timers = new TimerScheduler(repo);
 
     let host: BunWorkerHost | undefined;
@@ -1863,7 +1879,7 @@ while (true) {
 
     const db = openDatabase(":memory:");
     const repo = new SlackWorkersRepository(db);
-    const hub = new SlackHub(repo);
+    const hub = createTestHub(repo);
     const timers = new TimerScheduler(repo);
 
     let host: BunWorkerHost | undefined;
@@ -1951,7 +1967,7 @@ while (true) {
 
     const db = openDatabase(":memory:");
     const repo = new SlackWorkersRepository(db);
-    const hub = new SlackHub(repo);
+    const hub = createTestHub(repo);
     const timers = new TimerScheduler(repo);
     const globalAi = loadConfig({ homeDir: home, dbPath: ":memory:" });
 
@@ -2203,7 +2219,7 @@ while (true) {
 
     const db = openDatabase(":memory:");
     const repo = new SlackWorkersRepository(db);
-    const hub = new SlackHub(repo);
+    const hub = createTestHub(repo);
     const timers = new TimerScheduler(repo);
 
     const capturedLogs: string[] = [];
@@ -2350,7 +2366,7 @@ while (true) {
 
     const db = openDatabase(":memory:");
     const repo = new SlackWorkersRepository(db);
-    const hub = new SlackHub(repo);
+    const hub = createTestHub(repo);
     const timers = new TimerScheduler(repo);
 
     let host: BunWorkerHost | undefined;
@@ -2446,7 +2462,7 @@ while (true) {
 
       const db = openDatabase(":memory:");
       const repo = new SlackWorkersRepository(db);
-      const hub = new SlackHub(repo);
+      const hub = createTestHub(repo);
       const timers = new TimerScheduler(repo);
 
       let host: BunWorkerHost | undefined;
@@ -2570,7 +2586,7 @@ while (true) {
 
     const db = openDatabase(":memory:");
     const repo = new SlackWorkersRepository(db);
-    const hub = new SlackHub(repo);
+    const hub = createTestHub(repo);
     const timers = new TimerScheduler(repo);
 
     let host: BunWorkerHost | undefined;
@@ -2653,7 +2669,7 @@ while (true) {
 
     const db = openDatabase(":memory:");
     const repo = new SlackWorkersRepository(db);
-    const hub = new SlackHub(repo);
+    const hub = createTestHub(repo);
     const timers = new TimerScheduler(repo);
 
     let host: BunWorkerHost | undefined;
@@ -2918,7 +2934,7 @@ while (true) {
 
     const db = openDatabase(":memory:");
     const repo = new SlackWorkersRepository(db);
-    const hub = new SlackHub(repo);
+    const hub = createTestHub(repo);
     const timers = new TimerScheduler(repo);
 
     let host: BunWorkerHost | undefined;
